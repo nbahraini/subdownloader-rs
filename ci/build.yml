@@ -1,0 +1,69 @@
+name: Build
+
+# Builds the single `subdownloader` binary for Linux, Windows and macOS.
+# macOS binaries can only be produced on macOS runners (no cross-compile
+# from Linux), which is why this workflow exists.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            label: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            label: macos-arm64
+            target: aarch64-apple-darwin
+          - os: macos-13
+            label: macos-x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --target ${{ matrix.target }}
+
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }} -p subdownloader
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp README.md LICENSE dist/
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/subdownloader.exe" dist/
+          else
+            cp "target/${{ matrix.target }}/release/subdownloader" dist/
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: subdownloader-rs-${{ matrix.label }}
+          path: dist/

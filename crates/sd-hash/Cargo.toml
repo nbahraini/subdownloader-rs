@@ -1,0 +1,10 @@
+[package]
+name = "sd-hash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenSubtitles moviehash and TheSubDB MD5 hash"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+md-5.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "sd-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "egui desktop GUI for SubDownloader-RS"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-scan = { path = "../sd-scan" }
+sd-providers = { path = "../sd-providers" }
+sd-engine = { path = "../sd-engine" }
+sd-scraper = { path = "../sd-scraper" }
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "sd-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface, compatible with the original SubDownloader flags"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-hash = { path = "../sd-hash" }
+sd-scan = { path = "../sd-scan" }
+sd-providers = { path = "../sd-providers" }
+sd-engine = { path = "../sd-engine" }

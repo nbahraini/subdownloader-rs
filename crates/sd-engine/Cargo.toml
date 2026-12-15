@@ -1,0 +1,21 @@
+[package]
+name = "sd-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Batch orchestration: scan, hash, search, merge, download, extract, write"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-hash = { path = "../sd-hash" }
+sd-scan = { path = "../sd-scan" }
+sd-providers = { path = "../sd-providers" }
+sd-provider-opensubtitles = { path = "../sd-provider-opensubtitles" }
+sd-provider-thesubdb = { path = "../sd-provider-thesubdb" }
+sd-provider-gestdown = { path = "../sd-provider-gestdown" }
+sd-release = { path = "../sd-release" }
+sd-scraper = { path = "../sd-scraper" }
+serde.workspace = true
+zip.workspace = true
+flate2.workspace = true
+encoding_rs.workspace = true

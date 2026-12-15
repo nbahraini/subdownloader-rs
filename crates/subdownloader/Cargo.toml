@@ -1,0 +1,10 @@
+[package]
+name = "subdownloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SubDownloader-RS: automatic subtitle download/upload (GUI + CLI, one binary)"
+
+[dependencies]
+sd-cli = { path = "../sd-cli" }
+sd-gui = { path = "../sd-gui" }

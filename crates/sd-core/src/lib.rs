@@ -1,0 +1,943 @@
+//! Core domain types for SubDownloader-RS. No network, no GUI.
+//!
+//! Everything the other crates agree on lives here: video files, subtitle
+//! candidates, the language table (50+ languages with per-provider name
+//! mappings), rename/overwrite policies, candidate scoring, persisted
+//! configuration and the shared error type.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const APP_NAME: &str = "SubDownloader-RS";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// User-Agent string in the format providers expect: `AppName vX.Y`.
+pub fn user_agent() -> String {
+    format!("{APP_NAME} v{APP_VERSION}")
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SdError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("file too small to hash ({size} bytes, need at least {needed})")]
+    TooSmall { size: u64, needed: u64 },
+    #[error("provider '{0}' needs an API key (set it in Settings or OPENSUBTITLES_API_KEY)")]
+    MissingApiKey(String),
+    #[error("provider '{provider}' does not support {operation}")]
+    Unsupported {
+        provider: String,
+        operation: &'static str,
+    },
+    #[error("provider '{provider}' is busy, try again shortly ({detail})")]
+    ProviderBusy { provider: String, detail: String },
+    #[error("provider '{provider}' request failed: {detail}")]
+    Provider { provider: String, detail: String },
+    #[error("invalid data: {0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Message(String),
+}
+
+pub type SdResult<T> = Result<T, SdError>;
+
+// ---------------------------------------------------------------- languages
+
+/// One language, with the code/name each provider expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Language {
+    /// ISO 639-1 code (with region where providers distinguish, e.g. pt-br).
+    pub code: &'static str,
+    /// English name.
+    pub name: &'static str,
+    /// Name in the language itself.
+    pub native: &'static str,
+    /// Code used by the OpenSubtitles REST API.
+    pub opensubtitles: &'static str,
+    /// Code used by TheSubDB (ISO 639-1).
+    pub thesubdb: &'static str,
+    /// English name used by Gestdown/Addic7ed.
+    pub gestdown: &'static str,
+}
+
+const fn lang(
+    code: &'static str,
+    name: &'static str,
+    native: &'static str,
+    gestdown: &'static str,
+) -> Language {
+    Language {
+        code,
+        name,
+        native,
+        opensubtitles: code,
+        thesubdb: code,
+        gestdown,
+    }
+}
+
+/// 60+ languages, mirroring the original's "+50 languages" claim.
+pub static LANGUAGES: &[Language] = &[
+    lang("en", "English", "English", "English"),
+    lang("fa", "Persian", "فارسی", "Farsi/Persian"),
+    lang("ar", "Arabic", "العربية", "Arabic"),
+    lang("az", "Azerbaijani", "Azərbaycan", "Azerbaijani"),
+    lang("be", "Belarusian", "Беларуская", "Belarusian"),
+    lang("bg", "Bulgarian", "Български", "Bulgarian"),
+    lang("bn", "Bengali", "বাংলা", "Bengali"),
+    lang("bs", "Bosnian", "Bosanski", "Bosnian"),
+    lang("ca", "Catalan", "Català", "Catalan"),
+    lang("cs", "Czech", "Čeština", "Czech"),
+    lang("da", "Danish", "Dansk", "Danish"),
+    lang("de", "German", "Deutsch", "German"),
+    lang("el", "Greek", "Ελληνικά", "Greek"),
+    lang("es", "Spanish", "Español", "Spanish"),
+    lang("et", "Estonian", "Eesti", "Estonian"),
+    lang("eu", "Basque", "Euskara", "Basque"),
+    lang("fi", "Finnish", "Suomi", "Finnish"),
+    lang("fr", "French", "Français", "French"),
+    lang("ga", "Irish", "Gaeilge", "Irish"),
+    lang("gl", "Galician", "Galego", "Galician"),
+    lang("he", "Hebrew", "עברית", "Hebrew"),
+    lang("hi", "Hindi", "हिन्दी", "Hindi"),
+    lang("hr", "Croatian", "Hrvatski", "Croatian"),
+    lang("hu", "Hungarian", "Magyar", "Hungarian"),
+    lang("hy", "Armenian", "Հայերեն", "Armenian"),
+    lang("id", "Indonesian", "Bahasa Indonesia", "Indonesian"),
+    lang("is", "Icelandic", "Íslenska", "Icelandic"),
+    lang("it", "Italian", "Italiano", "Italian"),
+    lang("ja", "Japanese", "日本語", "Japanese"),
+    lang("ka", "Georgian", "ქართული", "Georgian"),
+    lang("kk", "Kazakh", "Қазақша", "Kazakh"),
+    lang("ko", "Korean", "한국어", "Korean"),
+    lang("ku", "Kurdish", "Kurdî", "Kurdish"),
+    lang("lt", "Lithuanian", "Lietuvių", "Lithuanian"),
+    lang("lv", "Latvian", "Latviešu", "Latvian"),
+    lang("mk", "Macedonian", "Македонски", "Macedonian"),
+    lang("ml", "Malayalam", "മലയാളം", "Malayalam"),
+    lang("ms", "Malay", "Bahasa Melayu", "Malay"),
+    lang("nl", "Dutch", "Nederlands", "Dutch"),
+    lang("no", "Norwegian", "Norsk", "Norwegian"),
+    lang("pl", "Polish", "Polski", "Polish"),
+    Language {
+        code: "pt-br",
+        name: "Portuguese (Brazil)",
+        native: "Português (Brasil)",
+        opensubtitles: "pt-br",
+        thesubdb: "pt",
+        gestdown: "Portuguese (Brazilian)",
+    },
+    lang("pt", "Portuguese", "Português", "Portuguese"),
+    lang("ro", "Romanian", "Română", "Romanian"),
+    lang("ru", "Russian", "Русский", "Russian"),
+    lang("sk", "Slovak", "Slovenčina", "Slovak"),
+    lang("sl", "Slovenian", "Slovenščina", "Slovenian"),
+    lang("sr", "Serbian", "Српски", "Serbian"),
+    lang("sv", "Swedish", "Svenska", "Swedish"),
+    lang("ta", "Tamil", "தமிழ்", "Tamil"),
+    lang("te", "Telugu", "తెలుగు", "Telugu"),
+    lang("th", "Thai", "ไทย", "Thai"),
+    lang("tl", "Tagalog", "Tagalog", "Tagalog"),
+    lang("tr", "Turkish", "Türkçe", "Turkish"),
+    lang("uk", "Ukrainian", "Українська", "Ukrainian"),
+    lang("ur", "Urdu", "اردو", "Urdu"),
+    lang("uz", "Uzbek", "O'zbek", "Uzbek"),
+    lang("vi", "Vietnamese", "Tiếng Việt", "Vietnamese"),
+    Language {
+        code: "zh-cn",
+        name: "Chinese (Simplified)",
+        native: "简体中文",
+        opensubtitles: "zh-cn",
+        thesubdb: "zh",
+        gestdown: "Chinese (Simplified)",
+    },
+    Language {
+        code: "zh-tw",
+        name: "Chinese (Traditional)",
+        native: "繁體中文",
+        opensubtitles: "zh-tw",
+        thesubdb: "zh",
+        gestdown: "Chinese (Traditional)",
+    },
+];
+
+/// Look a language up by ISO code or English name (case-insensitive).
+/// Also accepts legacy codes: `per`/`fas` -> fa, `eng` -> en, `pb` -> pt-br.
+pub fn language_by_code(code: &str) -> Option<&'static Language> {
+    let c = code.trim().to_ascii_lowercase();
+    let c = match c.as_str() {
+        "per" | "fas" => "fa",
+        "eng" => "en",
+        "pb" | "pob" => "pt-br",
+        "ze" => "zh-cn",
+        other => other,
+    };
+    LANGUAGES
+        .iter()
+        .find(|l| l.code == c || l.name.eq_ignore_ascii_case(&c))
+}
+
+/// ISO 639-2/T three-letter code (opensubtitles.org URLs use these).
+pub fn lang3(code: &str) -> &'static str {
+    match code {
+        "en" => "eng",
+        "fa" => "per",
+        "ar" => "ara",
+        "az" => "aze",
+        "be" => "bel",
+        "bg" => "bul",
+        "bn" => "ben",
+        "bs" => "bos",
+        "ca" => "cat",
+        "cs" => "cze",
+        "da" => "dan",
+        "de" => "ger",
+        "el" => "ell",
+        "es" => "spa",
+        "et" => "est",
+        "eu" => "baq",
+        "fi" => "fin",
+        "fr" => "fre",
+        "ga" => "gle",
+        "gl" => "glg",
+        "he" => "heb",
+        "hi" => "hin",
+        "hr" => "hrv",
+        "hu" => "hun",
+        "hy" => "arm",
+        "id" => "ind",
+        "is" => "ice",
+        "it" => "ita",
+        "ja" => "jpn",
+        "ka" => "geo",
+        "kk" => "kaz",
+        "ko" => "kor",
+        "ku" => "kur",
+        "lt" => "lit",
+        "lv" => "lav",
+        "mk" => "mac",
+        "ml" => "mal",
+        "ms" => "may",
+        "nl" => "dut",
+        "no" => "nor",
+        "pl" => "pol",
+        "pt" | "pt-br" => "por",
+        "ro" => "rum",
+        "ru" => "rus",
+        "sk" => "slo",
+        "sl" => "slv",
+        "sr" => "srp",
+        "sv" => "swe",
+        "ta" => "tam",
+        "te" => "tel",
+        "th" => "tha",
+        "tl" => "tgl",
+        "tr" => "tur",
+        "uk" => "ukr",
+        "ur" => "urd",
+        "uz" => "uzb",
+        "vi" => "vie",
+        "zh-cn" | "zh-tw" => "chi",
+        _ => "eng",
+    }
+}
+
+/// Parse a comma/space separated language list (`en,fa`) into codes.
+/// Unknown entries are returned in the second vector so callers can warn.
+pub fn parse_language_list(s: &str) -> (Vec<String>, Vec<String>) {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for part in s.split([',', ' ', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match language_by_code(part) {
+            Some(l) => {
+                if !ok.iter().any(|c: &String| c == l.code) {
+                    ok.push(l.code.to_string());
+                }
+            }
+            None => bad.push(part.to_string()),
+        }
+    }
+    (ok, bad)
+}
+
+// ------------------------------------------------------------------- videos
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFile {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Title guessed from the filename.
+    pub title: String,
+    pub year: Option<u32>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// IMDb id (`tt1234567`) from a neighbouring .nfo, if any.
+    pub imdb_id: Option<String>,
+    /// Subtitle files already sitting next to the video.
+    pub existing_subtitles: Vec<PathBuf>,
+}
+
+impl VideoFile {
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    pub fn is_tv(&self) -> bool {
+        self.season.is_some() && self.episode.is_some()
+    }
+}
+
+// --------------------------------------------------------------- candidates
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleCandidate {
+    /// Provider-scoped id (OpenSubtitles file_id, TheSubDB `hash:lang`, ...).
+    pub id: String,
+    pub provider_id: String,
+    /// ISO code from [`LANGUAGES`].
+    pub language: String,
+    /// Release name, e.g. `Movie.2024.1080p.WEB-DL-GRP`.
+    pub release: String,
+    pub file_name: Option<String>,
+    pub download_count: u64,
+    pub hearing_impaired: bool,
+    pub foreign_parts_only: bool,
+    /// True when the provider matched by file hash (perfect sync expected).
+    pub hash_match: bool,
+    pub uploader: Option<String>,
+    /// Direct download URL when the provider exposes one.
+    pub download_url: Option<String>,
+    /// Filled in by the engine: higher is better.
+    pub score: f64,
+    /// Human-readable match reasons, e.g. "+group GalaxyRG +1080p -codec differs".
+    #[serde(default)]
+    pub match_explanation: String,
+}
+
+impl SubtitleCandidate {
+    pub fn new(id: impl Into<String>, provider_id: impl Into<String>, language: &str) -> Self {
+        Self {
+            id: id.into(),
+            provider_id: provider_id.into(),
+            language: language.to_ascii_lowercase(),
+            release: String::new(),
+            file_name: None,
+            download_count: 0,
+            hearing_impaired: false,
+            foreign_parts_only: false,
+            hash_match: false,
+            uploader: None,
+            download_url: None,
+            score: 0.0,
+            match_explanation: String::new(),
+        }
+    }
+}
+
+/// Score a candidate against the user's language preference order.
+/// Hash matches dominate (they are frame-synced), then language preference,
+/// then popularity; hearing-impaired / foreign-parts-only are penalised
+/// unless the user asked for them.
+pub fn score_candidate(
+    c: &SubtitleCandidate,
+    preferred_languages: &[String],
+    want_hearing_impaired: bool,
+) -> f64 {
+    let mut score = 0.0;
+    if c.hash_match {
+        score += 1000.0;
+    }
+    if let Some(pos) = preferred_languages
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(&c.language))
+    {
+        score += 200.0 - (pos as f64) * 20.0;
+    } else {
+        score -= 500.0;
+    }
+    score += (c.download_count as f64 + 1.0).log10() * 10.0;
+    if c.hearing_impaired && !want_hearing_impaired {
+        score -= 30.0;
+    }
+    if c.foreign_parts_only {
+        score -= 60.0;
+    }
+    score
+}
+
+/// Sort best-first and drop exact duplicates (same provider+id, or same
+/// language+release+file name from different providers keeps the best).
+pub fn rank_candidates(
+    mut candidates: Vec<SubtitleCandidate>,
+    preferred_languages: &[String],
+    want_hearing_impaired: bool,
+) -> Vec<SubtitleCandidate> {
+    for c in &mut candidates {
+        c.score = score_candidate(c, preferred_languages, want_hearing_impaired);
+    }
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut seen: Vec<(String, String)> = Vec::new();
+    candidates.retain(|c| {
+        let key = (
+            c.language.clone(),
+            if c.release.is_empty() {
+                c.id.clone()
+            } else {
+                c.release.to_ascii_lowercase()
+            },
+        );
+        if seen.contains(&key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
+    candidates
+}
+
+// ----------------------------------------------------------------- policies
+
+/// How a downloaded subtitle file is named (original's --rename-* flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RenamePolicy {
+    /// Same basename as the video: `Movie.2024.en.srt` (players auto-load it).
+    #[default]
+    Video,
+    /// Keep the name the subtitle had online.
+    Online,
+    /// Video basename + language name: `Movie.2024.English.srt`.
+    Language,
+    /// Video basename + uploader: `Movie.2024.uploader.srt`.
+    Uploader,
+}
+
+impl RenamePolicy {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "video" => Some(Self::Video),
+            "online" => Some(Self::Online),
+            "lang" | "language" => Some(Self::Language),
+            "uploader" => Some(Self::Uploader),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Online => "online",
+            Self::Language => "lang",
+            Self::Uploader => "uploader",
+        }
+    }
+}
+
+/// What to do when a subtitle already exists (original's --sol/--los).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverwritePolicy {
+    /// Server Over Local: overwrite the existing file.
+    Sol,
+    /// Local Over Server: keep the local file, skip that language.
+    #[default]
+    Los,
+    /// Skip the video entirely if it already has any subtitle.
+    Skip,
+}
+
+impl OverwritePolicy {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "sol" => Some(Self::Sol),
+            "los" => Some(Self::Los),
+            "skip" => Some(Self::Skip),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Sol => "sol",
+            Self::Los => "los",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+fn sanitize_component(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Destination path for a downloaded subtitle next to `video`.
+/// `downloaded_name` is the filename the provider/archive gave us; its
+/// extension (usually .srt) is preserved.
+pub fn subtitle_destination(
+    video: &Path,
+    candidate: &SubtitleCandidate,
+    downloaded_name: Option<&str>,
+    policy: RenamePolicy,
+) -> PathBuf {
+    let dir = video.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitle".to_string());
+    let ext = downloaded_name
+        .and_then(|n| Path::new(n).extension())
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 5)
+        .unwrap_or_else(|| "srt".to_string());
+    let file_name = match policy {
+        RenamePolicy::Video => format!("{stem}.{}.{ext}", candidate.language),
+        RenamePolicy::Online => match downloaded_name {
+            Some(n) if !n.trim().is_empty() => sanitize_component(
+                Path::new(n)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .as_ref(),
+            ),
+            _ => format!("{stem}.{}.{ext}", candidate.language),
+        },
+        RenamePolicy::Language => {
+            let name = language_by_code(&candidate.language)
+                .map(|l| l.name)
+                .unwrap_or(&candidate.language);
+            format!("{stem}.{}.{ext}", sanitize_component(name))
+        }
+        RenamePolicy::Uploader => {
+            let up = candidate
+                .uploader
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or(&candidate.provider_id);
+            format!(
+                "{stem}.{}.{}.{ext}",
+                candidate.language,
+                sanitize_component(up)
+            )
+        }
+    };
+    dir.join(file_name)
+}
+
+/// True when `existing` (subtitle paths next to the video) already covers
+/// `language`, e.g. `Movie.en.srt` or `Movie.English.srt`.
+pub fn language_already_present(existing: &[PathBuf], language: &str) -> bool {
+    let lang_name = language_by_code(language).map(|l| l.name.to_ascii_lowercase());
+    existing.iter().any(|p| {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        name.contains(&format!(".{}.", language.to_ascii_lowercase()))
+            || lang_name
+                .as_ref()
+                .map(|n| name.contains(&format!(".{n}.")))
+                .unwrap_or(false)
+    })
+}
+
+// ------------------------------------------------------------ site scraping
+
+/// A user-editable subtitle website definition for the generic scraper
+/// (`sd-scraper`). Stored in the config file; built-ins are seeded once
+/// and then belong to the user (edits are never overwritten on upgrade).
+/// Public pages only: no login, no CAPTCHA solving, no paywall bypass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteDefinition {
+    pub name: String,
+    pub enabled: bool,
+    /// True for the shipped defaults (still fully editable/deletable).
+    pub builtin: bool,
+    /// Set when the definition was checked against the live site.
+    /// Unverified definitions ship disabled and are labelled as such.
+    pub verified: bool,
+    pub notes: String,
+    pub base_url: String,
+    /// Placeholders: {query} {title} {year} {season} {episode} {imdb}
+    /// {hash} {lang} {lang3} {lang_name}. Values are URL-encoded.
+    pub search_url_template: String,
+    /// Optional alternative template used when a moviehash is known.
+    pub hash_url_template: Option<String>,
+    /// Follow each result link to a detail page to find the download link.
+    pub detail_step: bool,
+    // CSS selectors (all optional; empty = zero-config auto-extraction).
+    pub row_selector: String,
+    pub title_selector: String,
+    pub link_selector: String,
+    pub language_selector: String,
+    pub downloads_selector: String,
+    pub download_link_selector: String,
+    /// Regex alternative to selectors, with named groups:
+    /// (?P<link>...) (?P<title>...) (?P<lang>...) (?P<downloads>...)
+    pub result_regex: String,
+    /// Regex to find the download link on a detail page (group 1 or
+    /// named group `link`).
+    pub download_regex: String,
+    /// Build the download URL directly: {id} {detail} {lang} {lang3}.
+    pub download_url_template: String,
+    pub user_agent: Option<String>,
+    /// Minimum delay between requests to this site (rate limit).
+    pub delay_ms: u64,
+}
+
+impl Default for SiteDefinition {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            builtin: false,
+            verified: false,
+            notes: String::new(),
+            base_url: String::new(),
+            search_url_template: String::new(),
+            hash_url_template: None,
+            detail_step: true,
+            row_selector: String::new(),
+            title_selector: String::new(),
+            link_selector: String::new(),
+            language_selector: String::new(),
+            downloads_selector: String::new(),
+            download_link_selector: String::new(),
+            result_regex: String::new(),
+            download_regex: String::new(),
+            download_url_template: String::new(),
+            user_agent: None,
+            delay_ms: 1000,
+        }
+    }
+}
+
+impl SiteDefinition {
+    /// Stable provider id for this site: `site:<slug>`.
+    pub fn provider_id(&self) -> String {
+        let slug: String = self
+            .name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("site:{}", slug.trim_matches('-'))
+    }
+}
+
+/// Built-in site definitions. All were checked from the build VM on
+/// 2026-12-15 and every one bot-blocked it (see notes), so they ship
+/// DISABLED and unverified: enable one, run "Test search", and adjust
+/// selectors if the site's markup has changed. Parsers are fixture-tested.
+pub fn builtin_sites() -> Vec<SiteDefinition> {
+    vec![
+        SiteDefinition {
+            name: "OpenSubtitles.org (web)".into(),
+            enabled: false,
+            builtin: true,
+            verified: false,
+            notes: "UNVERIFIED: site answered a bot-check (HTTP 401) from the build VM. Public search pages only; enable and Test search from your connection.".into(),
+            base_url: "https://www.opensubtitles.org".into(),
+            search_url_template:
+                "https://www.opensubtitles.org/en/search/sublanguageid-{lang3}/moviename-{query}"
+                    .into(),
+            hash_url_template: Some(
+                "https://www.opensubtitles.org/en/search/sublanguageid-{lang3}/moviehash-{hash}"
+                    .into(),
+            ),
+            detail_step: false,
+            row_selector: "table#search_results tr, tr.change".into(),
+            title_selector: "a".into(),
+            link_selector: "a[href*='/subtitles/']".into(),
+            download_url_template:
+                "https://www.opensubtitles.org/en/subtitleserve/sub/{id}".into(),
+            result_regex: r#"href="(?P<link>/en/subtitles/(?P<id>\d+)[^"]*)"[^>]*>(?P<title>[^<]+)"#
+                .into(),
+            ..Default::default()
+        },
+        SiteDefinition {
+            name: "Podnapisi".into(),
+            enabled: false,
+            builtin: true,
+            verified: false,
+            notes: "UNVERIFIED: connection failed from the build VM. Enable and Test search; zero-config link extraction is the fallback.".into(),
+            base_url: "https://www.podnapisi.net".into(),
+            search_url_template:
+                "https://www.podnapisi.net/subtitles/search/?keywords={query}".into(),
+            detail_step: true,
+            ..Default::default()
+        },
+        SiteDefinition {
+            name: "YIFY Subtitles".into(),
+            enabled: false,
+            builtin: true,
+            verified: false,
+            notes: "UNVERIFIED: search page loaded but returned no server-side results from the build VM (JS-driven). Movies only.".into(),
+            base_url: "https://yifysubtitles.ch".into(),
+            search_url_template: "https://yifysubtitles.ch/search?q={query}".into(),
+            detail_step: true,
+            row_selector: "ul.media-list li".into(),
+            link_selector: "a".into(),
+            ..Default::default()
+        },
+        SiteDefinition {
+            name: "SubDL".into(),
+            enabled: false,
+            builtin: true,
+            verified: false,
+            notes: "UNVERIFIED: Cloudflare challenge (HTTP 403) from the build VM; site may require JS rendering.".into(),
+            base_url: "https://subdl.com".into(),
+            search_url_template: "https://subdl.com/search?q={query}".into(),
+            detail_step: true,
+            ..Default::default()
+        },
+    ]
+}
+
+// ------------------------------------------------------------------- config
+
+/// Persisted settings. The OpenSubtitles password is deliberately NOT here:
+/// it is session-only and never written to disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Config schema version (2 = scraper sites added).
+    #[serde(default)]
+    pub schema_version: u32,
+    pub languages: Vec<String>,
+    pub enabled_providers: Vec<String>,
+    pub opensubtitles_api_key: Option<String>,
+    pub opensubtitles_username: Option<String>,
+    pub rename_policy: RenamePolicy,
+    pub overwrite_policy: OverwritePolicy,
+    pub convert_to_utf8: bool,
+    pub recursive: bool,
+    pub hearing_impaired: bool,
+    /// Scraper site definitions (built-ins seeded once, then user-owned).
+    #[serde(default)]
+    pub sites: Vec<SiteDefinition>,
+    #[serde(default)]
+    pub sites_initialized: bool,
+    /// Runtime-only restriction from CLI --site (never persisted).
+    #[serde(skip)]
+    pub site_filter: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            languages: vec!["en".to_string(), "fa".to_string()],
+            // OpenSubtitles REST API is optional (needs the user's own
+            // key): off by default, enabled in Settings/--provider.
+            enabled_providers: vec!["thesubdb".to_string(), "gestdown".to_string()],
+            opensubtitles_api_key: None,
+            opensubtitles_username: None,
+            rename_policy: RenamePolicy::Video,
+            overwrite_policy: OverwritePolicy::Los,
+            convert_to_utf8: true,
+            recursive: true,
+            hearing_impaired: false,
+            schema_version: 2,
+            sites: builtin_sites(),
+            sites_initialized: true,
+            site_filter: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Per-OS config file: `%APPDATA%\SubDownloader-RS\config.json` on
+    /// Windows, `~/Library/Application Support/...` on macOS,
+    /// `~/.config/subdownloader-rs/config.json` on Linux.
+    pub fn config_path() -> Option<PathBuf> {
+        directories::ProjectDirs::from("", "", APP_NAME).map(|d| d.config_dir().join("config.json"))
+    }
+
+    pub fn load_from(path: &Path) -> SdResult<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let mut cfg: Self = serde_json::from_str(&text).unwrap_or_default();
+                cfg.normalize();
+                Ok(cfg)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Seed built-in sites exactly once; user edits/deletions persist.
+    pub fn normalize(&mut self) {
+        if !self.sites_initialized {
+            if self.sites.is_empty() {
+                self.sites = builtin_sites();
+            }
+            self.sites_initialized = true;
+        }
+        if self.schema_version < 2 {
+            self.schema_version = 2;
+        }
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::config_path()
+            .and_then(|p| Self::load_from(&p).ok())
+            .unwrap_or_default();
+        // Environment wins over the file, so keys can stay out of disk.
+        if let Ok(key) = std::env::var("OPENSUBTITLES_API_KEY") {
+            if !key.trim().is_empty() {
+                cfg.opensubtitles_api_key = Some(key);
+            }
+        }
+        cfg
+    }
+
+    pub fn save_to(&self, path: &Path) -> SdResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| SdError::Invalid(e.to_string()))?;
+        std::fs::write(path, text)?;
+        // The file may hold an API key: owner-only on Unix, best effort.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn save(&self) -> SdResult<()> {
+        match Self::config_path() {
+            Some(p) => self.save_to(&p),
+            None => Err(SdError::Message("no config directory available".into())),
+        }
+    }
+
+    pub fn provider_enabled(&self, id: &str) -> bool {
+        self.enabled_providers.iter().any(|p| p == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_table_has_50_plus_and_persian() {
+        assert!(LANGUAGES.len() >= 50, "got {}", LANGUAGES.len());
+        let fa = language_by_code("fa").unwrap();
+        assert_eq!(fa.name, "Persian");
+        assert_eq!(fa.opensubtitles, "fa");
+        assert_eq!(language_by_code("per").unwrap().code, "fa");
+        assert_eq!(language_by_code("EN").unwrap().code, "en");
+        assert_eq!(language_by_code("pt-br").unwrap().thesubdb, "pt");
+        assert!(language_by_code("xx").is_none());
+    }
+
+    #[test]
+    fn parse_language_list_dedupes_and_reports_bad() {
+        let (ok, bad) = parse_language_list("en, fa en,zz");
+        assert_eq!(ok, vec!["en", "fa"]);
+        assert_eq!(bad, vec!["zz"]);
+    }
+
+    #[test]
+    fn hash_match_beats_popularity_and_language_order_matters() {
+        let mut hashed = SubtitleCandidate::new("1", "p", "fa");
+        hashed.hash_match = true;
+        let mut popular = SubtitleCandidate::new("2", "p", "en");
+        popular.download_count = 1_000_000;
+        let prefs = vec!["en".to_string(), "fa".to_string()];
+        assert!(score_candidate(&hashed, &prefs, false) > score_candidate(&popular, &prefs, false));
+        let mut en = SubtitleCandidate::new("3", "p", "en");
+        en.release = "a".into();
+        let mut fa = SubtitleCandidate::new("4", "p", "fa");
+        fa.release = "b".into();
+        let ranked = rank_candidates(vec![fa, en], &prefs, false);
+        assert_eq!(ranked[0].language, "en");
+    }
+
+    #[test]
+    fn rank_dedupes_same_release() {
+        let mut a = SubtitleCandidate::new("1", "p1", "en");
+        a.release = "Movie.2024".into();
+        a.download_count = 10;
+        let mut b = SubtitleCandidate::new("2", "p2", "en");
+        b.release = "movie.2024".into();
+        let ranked = rank_candidates(vec![a, b], &["en".to_string()], false);
+        assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn rename_policies() {
+        let video = Path::new("/films/Movie.2024.mkv");
+        let mut c = SubtitleCandidate::new("1", "opensubtitles", "fa");
+        c.uploader = Some("some/user".into());
+        assert_eq!(
+            subtitle_destination(video, &c, Some("x.srt"), RenamePolicy::Video),
+            PathBuf::from("/films/Movie.2024.fa.srt")
+        );
+        assert_eq!(
+            subtitle_destination(video, &c, Some("Online.Name.srt"), RenamePolicy::Online),
+            PathBuf::from("/films/Online.Name.srt")
+        );
+        assert_eq!(
+            subtitle_destination(video, &c, None, RenamePolicy::Language),
+            PathBuf::from("/films/Movie.2024.Persian.srt")
+        );
+        assert_eq!(
+            subtitle_destination(video, &c, None, RenamePolicy::Uploader),
+            PathBuf::from("/films/Movie.2024.fa.some_user.srt")
+        );
+    }
+
+    #[test]
+    fn existing_language_detection() {
+        let existing = vec![
+            PathBuf::from("/f/Movie.en.srt"),
+            PathBuf::from("/f/Movie.Persian.srt"),
+        ];
+        assert!(language_already_present(&existing, "en"));
+        assert!(language_already_present(&existing, "fa"));
+        assert!(!language_already_present(&existing, "de"));
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let dir = std::env::temp_dir().join(format!("sd-core-test-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.languages = vec!["fa".into()];
+        cfg.rename_policy = RenamePolicy::Online;
+        cfg.overwrite_policy = OverwritePolicy::Sol;
+        cfg.save_to(&path).unwrap();
+        let loaded = AppConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.languages, vec!["fa"]);
+        assert_eq!(loaded.rename_policy, RenamePolicy::Online);
+        assert_eq!(loaded.overwrite_policy, OverwritePolicy::Sol);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

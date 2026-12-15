@@ -1,0 +1,9 @@
+[package]
+name = "sd-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Recursive video discovery, filename parsing, .nfo IMDb extraction"
+
+[dependencies]
+sd-core = { path = "../sd-core" }

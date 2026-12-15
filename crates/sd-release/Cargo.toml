@@ -1,0 +1,10 @@
+[package]
+name = "sd-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Release-name tag parsing and match scoring with explanations"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+serde.workspace = true

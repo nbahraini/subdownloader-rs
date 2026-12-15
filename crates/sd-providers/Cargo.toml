@@ -1,0 +1,10 @@
+[package]
+name = "sd-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SubtitleProvider trait and registry for SubDownloader-RS"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+serde.workspace = true
