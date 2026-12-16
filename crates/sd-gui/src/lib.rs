@@ -1,7 +1,8 @@
 //! egui desktop GUI. All scanning/searching/downloading/translating runs on
 //! background threads and reports back over a channel, so the window never
 //! freezes. Pages: Main (search/download), Settings (general, sites,
-//! providers, translation), Translate/Convert, Subtitle Editor. An
+//! providers, translation, encoding), Translate/Convert, Subtitle Editor,
+//! Encoding Converter. An
 //! always-visible status bar + log panel stay on screen on every page.
 //!
 //! RTL note: subtitle text is always stored and edited in logical order.
@@ -157,6 +158,204 @@ fn language_combo(
         });
 }
 
+/// One selectable encoding, flattened from `sd_encoding::EncodingInfo`
+/// (cached once at startup; the list is static).
+#[derive(Debug, Clone)]
+struct EncChoice {
+    name: String,
+    codepage: Option<u32>,
+    can_encode: bool,
+}
+
+impl EncChoice {
+    fn label(&self) -> String {
+        match self.codepage {
+            Some(cp) => format!("{} ({cp})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+fn load_encodings() -> Vec<EncChoice> {
+    sd_encoding::all_encodings()
+        .into_iter()
+        .map(|e| EncChoice {
+            name: e.name,
+            codepage: e.codepage,
+            can_encode: e.can_encode,
+        })
+        .collect()
+}
+
+/// "windows-1256 (1256)"-style label for an encoding name.
+fn encoding_label(encodings: &[EncChoice], name: &str) -> String {
+    encodings
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| e.label())
+        .unwrap_or_else(|| name.to_string())
+}
+
+/// Canonical encoding name (aliases resolved), lower-cased as fallback.
+fn canonical_encoding(name: &str) -> String {
+    sd_encoding::encoding_by_name(name)
+        .map(|e| e.name.to_ascii_lowercase())
+        .unwrap_or_else(|| name.trim().to_ascii_lowercase())
+}
+
+/// Searchable encoding combo box. `filter` is the caller's search buffer;
+/// `only_can_encode` hides decode-only encodings (for target pickers).
+fn encoding_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    encodings: &[EncChoice],
+    current: &mut String,
+    filter: &mut String,
+    only_can_encode: bool,
+) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(encoding_label(encodings, current))
+        .width(230.0)
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text("filter: name or codepage…")
+                    .desired_width(210.0),
+            );
+            let f = filter.trim().to_ascii_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for enc in encodings {
+                        if only_can_encode && !enc.can_encode {
+                            continue;
+                        }
+                        if !f.is_empty()
+                            && !enc.name.to_ascii_lowercase().contains(&f)
+                            && !enc
+                                .codepage
+                                .map(|cp| cp.to_string().contains(&f))
+                                .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        ui.selectable_value(current, enc.name.clone(), enc.label());
+                    }
+                });
+        });
+}
+
+/// Detection-confidence colour: green ≥ 85, amber ≥ threshold, red below.
+fn detection_color(confidence: u8, threshold: u8) -> egui::Color32 {
+    if confidence < threshold {
+        egui::Color32::from_rgb(210, 80, 60)
+    } else if confidence >= 85 {
+        egui::Color32::from_rgb(50, 170, 80)
+    } else {
+        egui::Color32::from_rgb(220, 160, 40)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Extensions the Encoding Converter collects from folders / drag & drop:
+/// subtitle formats plus plain-text-ish files.
+const ENCODING_EXTENSIONS: &[&str] = &[
+    "srt", "vtt", "ass", "ssa", "sbv", "sub", "ttml", "dfxp", "mpl2", "jss", "txt", "html", "htm",
+    "xml",
+];
+
+fn has_encoding_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| ENCODING_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Visual-order rendering line by line: only RTL-dominant lines are
+/// reversed, so timestamps/numbers in a preview stay readable.
+fn visual_rtl_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if rtl_dominant(line) {
+                line.chars().rev().collect::<String>()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// First ~3 lines of a preview, each truncated for table display.
+fn preview_snippet(text: &str) -> String {
+    text.lines()
+        .take(3)
+        .map(|line| {
+            let line = line.trim_end();
+            if line.chars().count() > 64 {
+                format!("{}…", line.chars().take(64).collect::<String>())
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Read up to `cap` bytes of a file (detection/preview sample).
+fn read_sample(path: &std::path::Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.by_ref().take(cap as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read a subtitle file, detect its encoding from the raw bytes, then
+/// parse it (extension hint first, content sniffing as fallback — same
+/// behaviour as `Subtitle::from_path`). Returns (subtitle, encoding,
+/// confidence %).
+fn read_subtitle_detecting(path: &std::path::Path) -> Result<(Subtitle, String, u8), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let detection = sd_encoding::detect(&bytes);
+    let hint = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(SubFormat::from_extension);
+    let sub = match Subtitle::parse(&bytes, hint) {
+        Ok(sub) => sub,
+        Err(first) => Subtitle::parse(&bytes, None).map_err(|_| first)?,
+    };
+    Ok((sub, detection.encoding, detection.confidence))
+}
+
+/// Collect subtitle/text files from a folder (optionally recursively).
+fn collect_encoding_files(dir: &std::path::Path, recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive {
+                collect_encoding_files(&path, recursive, out);
+            }
+        } else if has_encoding_extension(&path) {
+            out.push(path);
+        }
+    }
+}
+
 fn confidence_color(conf: MatchConfidence) -> egui::Color32 {
     match conf {
         MatchConfidence::ExactHash => egui::Color32::from_rgb(50, 170, 80),
@@ -195,6 +394,7 @@ enum Page {
     Settings,
     Translate,
     Editor,
+    Encoding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +403,7 @@ enum SettingsSection {
     Sites,
     Providers,
     Translation,
+    Encoding,
     About,
 }
 
@@ -214,6 +415,7 @@ enum Activity {
     Downloading,
     Uploading,
     Translating,
+    Converting,
 }
 
 impl Activity {
@@ -225,6 +427,7 @@ impl Activity {
             Self::Downloading => "Downloading",
             Self::Uploading => "Uploading",
             Self::Translating => "Translating",
+            Self::Converting => "Converting encoding",
         }
     }
 }
@@ -253,6 +456,23 @@ enum WorkerMessage {
         total: usize,
     },
     TranslateDone(Result<TranslateOk, TranslateErr>),
+    EncodingProgress {
+        done: usize,
+        total: usize,
+        current: String,
+    },
+    EncodingRowDone {
+        path: PathBuf,
+        status: String,
+        backup: Option<(PathBuf, PathBuf)>,
+        /// True when the file itself was rewritten (re-detect it).
+        in_place: bool,
+    },
+    EncodingBatchDone {
+        converted: usize,
+        skipped: usize,
+        failed: usize,
+    },
     VideoInfoDone(VideoInfoData),
     UpdateDone(Result<(String, String, bool), String>),
     Log(String),
@@ -300,8 +520,298 @@ enum SortMode {
     Downloads,
 }
 
+/// Line-ending choice (mirrors `sd_encoding::LineEndings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncLineEndings {
+    Keep,
+    Crlf,
+    Lf,
+}
+
+impl EncLineEndings {
+    fn to_sd(self) -> sd_encoding::LineEndings {
+        match self {
+            Self::Keep => sd_encoding::LineEndings::Keep,
+            Self::Crlf => sd_encoding::LineEndings::Crlf,
+            Self::Lf => sd_encoding::LineEndings::Lf,
+        }
+    }
+}
+
+/// Unmappable-character choice (mirrors `sd_encoding::UnmappablePolicy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncUnmappable {
+    ReplaceQuestion,
+    HtmlEntity,
+    Skip,
+}
+
+impl EncUnmappable {
+    fn to_sd(self) -> sd_encoding::UnmappablePolicy {
+        match self {
+            Self::ReplaceQuestion => sd_encoding::UnmappablePolicy::ReplaceQuestion,
+            Self::HtmlEntity => sd_encoding::UnmappablePolicy::HtmlEntity,
+            Self::Skip => sd_encoding::UnmappablePolicy::Skip,
+        }
+    }
+}
+
+/// Where converted files go (config `encoding_output_mode` strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EncOutputMode {
+    InPlaceBackup,
+    Suffix,
+    OutputFolder,
+}
+
+impl EncOutputMode {
+    fn from_config(s: &str) -> Self {
+        match s {
+            "suffix" => Self::Suffix,
+            "output_folder" => Self::OutputFolder,
+            _ => Self::InPlaceBackup,
+        }
+    }
+}
+
+/// One file in the Encoding Converter table.
+struct EncodingRow {
+    path: PathBuf,
+    size: u64,
+    detected: String,
+    confidence: u8,
+    mojibake: bool,
+    reason: String,
+    alternatives: String,
+    /// Chosen source encoding (starts as the detected one; user-overridable).
+    source: String,
+    source_filter: String,
+    preview: String,
+    status: String,
+    needs_confirmation: bool,
+}
+
+impl EncodingRow {
+    fn from_path(path: PathBuf) -> Result<Self, String> {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let sample = read_sample(&path, 1024 * 1024)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        let detection = sd_encoding::detect(&sample);
+        let preview = preview_snippet(&sd_encoding::preview(&sample, &detection.encoding, 300));
+        let alternatives = detection
+            .alternatives
+            .iter()
+            .map(|(name, conf)| format!("{name} ({conf}%)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self {
+            path,
+            size,
+            source: detection.encoding.clone(),
+            detected: detection.encoding,
+            confidence: detection.confidence,
+            mojibake: detection.mojibake,
+            reason: detection.reason,
+            alternatives,
+            source_filter: String::new(),
+            preview,
+            status: String::new(),
+            needs_confirmation: false,
+        })
+    }
+
+    /// Re-run detection + preview (after undo-restore or source change).
+    fn refresh(&mut self, reset_source: bool) {
+        if let Ok(sample) = read_sample(&self.path, 1024 * 1024) {
+            self.size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            if reset_source {
+                let detection = sd_encoding::detect(&sample);
+                self.alternatives = detection
+                    .alternatives
+                    .iter()
+                    .map(|(name, conf)| format!("{name} ({conf}%)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.detected = detection.encoding;
+                self.confidence = detection.confidence;
+                self.mojibake = detection.mojibake;
+                self.reason = detection.reason;
+                self.source = self.detected.clone();
+            }
+            self.preview = preview_snippet(&sd_encoding::preview(&sample, &self.source, 300));
+        }
+    }
+}
+
+struct EncodingState {
+    rows: Vec<EncodingRow>,
+    recursive: bool,
+    target: String,
+    target_filter: String,
+    bom: bool,
+    line_endings: EncLineEndings,
+    unmappable: EncUnmappable,
+    output_mode: EncOutputMode,
+    suffix: String,
+    output_folder: Option<PathBuf>,
+    skip_already_target: bool,
+    summary: String,
+    converting: bool,
+    progress: (usize, usize),
+    /// (original, .bak) pairs from the last in-place batch, for Undo.
+    last_batch_backups: Vec<(PathBuf, PathBuf)>,
+}
+
+/// One conversion job, run on the worker thread.
+struct EncodingJob {
+    path: PathBuf,
+    source: String,
+    detected: String,
+    confidence: u8,
+    mojibake: bool,
+    force: bool,
+}
+
+/// Options shared by a conversion batch.
+#[derive(Clone)]
+struct EncodingJobOptions {
+    target: String,
+    bom: bool,
+    line_endings: EncLineEndings,
+    unmappable: EncUnmappable,
+    output_mode: EncOutputMode,
+    suffix: String,
+    output_folder: Option<PathBuf>,
+    skip_already_target: bool,
+    backup: bool,
+    threshold: u8,
+}
+
+enum EncodingOutcome {
+    Converted,
+    Skipped,
+    Failed,
+}
+
+/// Convert one file. Returns (status line, backup pair, outcome).
+fn run_encoding_job(
+    job: &EncodingJob,
+    opts: &EncodingJobOptions,
+) -> (String, Option<(PathBuf, PathBuf)>, EncodingOutcome) {
+    let failed = |msg: String| (format!("failed: {msg}"), None, EncodingOutcome::Failed);
+    // Low-confidence detections are never converted silently; an explicit
+    // source override counts as the user's confirmation.
+    if !job.force
+        && job.confidence < opts.threshold
+        && canonical_encoding(&job.source) == canonical_encoding(&job.detected)
+    {
+        return (
+            format!("low confidence ({}%) — needs confirmation", job.confidence),
+            None,
+            EncodingOutcome::Skipped,
+        );
+    }
+    if opts.skip_already_target
+        && !job.mojibake
+        && canonical_encoding(&job.detected) == canonical_encoding(&opts.target)
+        && canonical_encoding(&job.source) == canonical_encoding(&opts.target)
+    {
+        return (
+            format!("skipped — already {}", opts.target),
+            None,
+            EncodingOutcome::Skipped,
+        );
+    }
+    let bytes = match std::fs::read(&job.path) {
+        Ok(b) => b,
+        Err(e) => return failed(format!("could not read file: {e}")),
+    };
+    let convert_options = sd_encoding::ConvertOptions {
+        bom: opts.bom,
+        line_endings: opts.line_endings.to_sd(),
+        unmappable: opts.unmappable.to_sd(),
+    };
+    // Mojibake (double-encoded) files go through auto-detection so the
+    // double encoding is undone, unless the user picked a source manually.
+    let source_arg: Option<&str> =
+        if job.mojibake && canonical_encoding(&job.source) == canonical_encoding(&job.detected) {
+            None
+        } else {
+            Some(job.source.as_str())
+        };
+    let conversion =
+        match sd_encoding::convert_bytes(&bytes, source_arg, &opts.target, &convert_options) {
+            Ok(c) => c,
+            Err(e) => return failed(e),
+        };
+    // Decide the output path.
+    let mut backup: Option<(PathBuf, PathBuf)> = None;
+    let out_path = match opts.output_mode {
+        EncOutputMode::InPlaceBackup => {
+            if opts.backup {
+                let bak = PathBuf::from(format!("{}.bak", job.path.display()));
+                if let Err(e) = std::fs::copy(&job.path, &bak) {
+                    return failed(format!("could not write backup {}: {e}", bak.display()));
+                }
+                backup = Some((job.path.clone(), bak));
+            }
+            job.path.clone()
+        }
+        EncOutputMode::Suffix => {
+            let suffix = if opts.suffix.trim().is_empty() {
+                ".utf8"
+            } else {
+                opts.suffix.trim()
+            };
+            let stem = job
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "subtitle".into());
+            let name = match job.path.extension().and_then(|e| e.to_str()) {
+                Some(ext) => format!("{stem}{suffix}.{ext}"),
+                None => format!("{stem}{suffix}"),
+            };
+            match job.path.parent() {
+                Some(parent) => parent.join(name),
+                None => PathBuf::from(name),
+            }
+        }
+        EncOutputMode::OutputFolder => {
+            let Some(folder) = &opts.output_folder else {
+                return failed("no output folder chosen".into());
+            };
+            if let Err(e) = std::fs::create_dir_all(folder) {
+                return failed(format!("could not create {}: {e}", folder.display()));
+            }
+            let name = job
+                .path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| "subtitle".into());
+            folder.join(name)
+        }
+    };
+    if let Err(e) = std::fs::write(&out_path, &conversion.bytes) {
+        return failed(format!("could not write {}: {e}", out_path.display()));
+    }
+    let mut status = "converted ✓".to_string();
+    if job.mojibake {
+        status.push_str(" (double-encoding fixed)");
+    }
+    if conversion.loss_count > 0 {
+        status.push_str(&format!(" — loss {} char(s)", conversion.loss_count));
+    }
+    if out_path != job.path {
+        status.push_str(&format!(" → {}", out_path.display()));
+    }
+    (status, backup, EncodingOutcome::Converted)
+}
+
 struct TranslateState {
     path: Option<PathBuf>,
+    /// (encoding name, confidence %) detected when the file was opened.
+    detected_encoding: Option<(String, u8)>,
     subtitle: Option<Subtitle>,
     source: String,
     target: String,
@@ -326,6 +836,11 @@ struct TranslateState {
 struct EditorState {
     editor: Option<Editor>,
     path: Option<PathBuf>,
+    /// (encoding name, confidence %) detected when the file was opened.
+    detected_encoding: Option<(String, u8)>,
+    /// Encoding used when saving (defaults to config `encoding_target`).
+    save_encoding: String,
+    save_encoding_filter: String,
     dirty: bool,
     selected: Option<usize>,
     start_bufs: Vec<String>,
@@ -356,6 +871,9 @@ impl EditorState {
         Self {
             editor: None,
             path: None,
+            detected_encoding: None,
+            save_encoding: "utf-8".into(),
+            save_encoding_filter: String::new(),
             dirty: false,
             selected: None,
             start_bufs: Vec::new(),
@@ -444,6 +962,10 @@ pub struct SubDownloaderApp {
     test_output: String,
     translate: TranslateState,
     editor_state: EditorState,
+    encoding: EncodingState,
+    /// Cached `sd_encoding::all_encodings()` for the combo boxes.
+    encodings: Vec<EncChoice>,
+    settings_encoding_filter: String,
     pending_action: Option<PendingAction>,
     pending_loaded: Option<(Subtitle, Option<PathBuf>)>,
     short_cps_settings_input: String,
@@ -472,6 +994,7 @@ impl SubDownloaderApp {
         let short_cps_initial = config.short_line_max_cps;
         let translate = TranslateState {
             path: None,
+            detected_encoding: None,
             subtitle: None,
             source: if config.translate_source.is_empty() {
                 "en".into()
@@ -503,14 +1026,38 @@ impl SubDownloaderApp {
             fps_to: "25".into(),
             strip_tags: false,
         };
+        // Encoding Converter defaults come from config.
+        let encoding = EncodingState {
+            rows: Vec::new(),
+            recursive: config.recursive,
+            target: if config.encoding_target.trim().is_empty() {
+                "utf-8".into()
+            } else {
+                config.encoding_target.clone()
+            },
+            target_filter: String::new(),
+            bom: config.encoding_bom,
+            line_endings: EncLineEndings::Keep,
+            unmappable: EncUnmappable::ReplaceQuestion,
+            output_mode: EncOutputMode::from_config(&config.encoding_output_mode),
+            suffix: ".utf8".into(),
+            output_folder: None,
+            skip_already_target: true,
+            summary: String::new(),
+            converting: false,
+            progress: (0, 0),
+            last_batch_backups: Vec::new(),
+        };
         // SUBDOWNLOADER_VIEW selects the initial page (screenshots/smoke):
-        // settings | sites | translate | editor | main.
+        // settings | sites | translate | editor | encoding | main.
         let view = std::env::var("SUBDOWNLOADER_VIEW").unwrap_or_default();
         let (page, settings_section) = match view.as_str() {
             "settings" => (Page::Settings, SettingsSection::General),
             "sites" => (Page::Settings, SettingsSection::Sites),
             "translate" => (Page::Translate, SettingsSection::General),
             "editor" => (Page::Editor, SettingsSection::General),
+            "encoding" => (Page::Encoding, SettingsSection::General),
+            "settings-encoding" => (Page::Settings, SettingsSection::Encoding),
             _ => (Page::Main, SettingsSection::General),
         };
         let mut app = Self {
@@ -548,6 +1095,9 @@ impl SubDownloaderApp {
             test_output: String::new(),
             translate,
             editor_state: EditorState::new(),
+            encoding,
+            encodings: load_encodings(),
+            settings_encoding_filter: String::new(),
             pending_action: None,
             pending_loaded: None,
             short_cps_settings_input: format!("{short_cps_initial}"),
@@ -558,10 +1108,18 @@ impl SubDownloaderApp {
             update_checking: false,
         };
         app.editor_state.short_cps_input = format!("{}", app.config.short_line_max_cps);
+        if !app.config.encoding_target.trim().is_empty() {
+            app.editor_state.save_encoding = app.config.encoding_target.clone();
+        }
         // Optional pre-opened folder (used by smoke tests / file managers).
+        // On the Encoding page it preloads converter rows instead.
         if let Ok(dir) = std::env::var("SUBDOWNLOADER_OPEN_DIR") {
             if !dir.is_empty() {
-                app.add_paths(vec![PathBuf::from(dir)]);
+                if app.page == Page::Encoding {
+                    app.add_encoding_paths(vec![PathBuf::from(dir)]);
+                } else {
+                    app.add_paths(vec![PathBuf::from(dir)]);
+                }
             }
         }
         // Sample subtitle preload for editor/translate screenshots.
@@ -574,6 +1132,28 @@ impl SubDownloaderApp {
                         _ => app.load_translate_path(path, None, None),
                     }
                 }
+            }
+        }
+        // Encoding-page sample preload for screenshots/smoke:
+        // SUBDOWNLOADER_ENCODING_SAMPLES = ';'-separated files and/or
+        // folders; falls back to SUBDOWNLOADER_SAMPLE_SUB (single file).
+        if app.page == Page::Encoding {
+            let samples = std::env::var("SUBDOWNLOADER_ENCODING_SAMPLES")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("SUBDOWNLOADER_SAMPLE_SUB")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(samples) = samples {
+                let paths: Vec<PathBuf> = samples
+                    .split(';')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                app.add_encoding_paths(paths);
             }
         }
         app
@@ -1191,6 +1771,60 @@ impl SubDownloaderApp {
                         }
                     }
                 }
+                WorkerMessage::EncodingProgress {
+                    done,
+                    total,
+                    current,
+                } => {
+                    self.encoding.progress = (done, total);
+                    self.current_file = current;
+                }
+                WorkerMessage::EncodingRowDone {
+                    path,
+                    status,
+                    backup,
+                    in_place,
+                } => {
+                    if let Some(row) = self.encoding.rows.iter_mut().find(|r| r.path == path) {
+                        row.status = status;
+                        row.needs_confirmation = false;
+                        // Re-detect in-place results so the table shows the
+                        // new encoding; suffix/output-folder originals keep
+                        // their detection (refresh is harmless there too,
+                        // but would reset a user source override).
+                        if in_place {
+                            row.refresh(true);
+                        }
+                    }
+                    if let Some(pair) = backup {
+                        self.encoding.last_batch_backups.push(pair);
+                    }
+                }
+                WorkerMessage::EncodingBatchDone {
+                    converted,
+                    skipped,
+                    failed,
+                } => {
+                    self.encoding.converting = false;
+                    self.busy = false;
+                    self.activity = Activity::Idle;
+                    let needs = self
+                        .encoding
+                        .rows
+                        .iter()
+                        .filter(|r| r.needs_confirmation)
+                        .count();
+                    self.encoding.summary = format!(
+                        "Converted {converted}, skipped {skipped}, failed {failed}{}",
+                        if needs > 0 {
+                            format!(", {needs} low-confidence awaiting confirmation")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    let summary = self.encoding.summary.clone();
+                    self.log(format!("Encoding conversion finished: {summary}"));
+                }
                 WorkerMessage::VideoInfoDone(info) => {
                     self.video_info_loading = false;
                     self.log(format!("Video info ready for {}", info.path.display()));
@@ -1233,14 +1867,15 @@ impl SubDownloaderApp {
         source: Option<String>,
         target: Option<String>,
     ) {
-        match Subtitle::from_path(&path) {
-            Ok(sub) => {
+        match read_subtitle_detecting(&path) {
+            Ok((sub, encoding, confidence)) => {
                 let n = sub.cues.len();
                 if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                     if let Some(fmt) = SubFormat::from_extension(ext) {
                         self.translate.convert_format = fmt;
                     }
                 }
+                self.translate.detected_encoding = Some((encoding, confidence));
                 self.translate.subtitle = Some(sub);
                 self.translate.path = Some(path.clone());
                 self.translate.translated = Vec::new();
@@ -1273,6 +1908,10 @@ impl SubDownloaderApp {
         }
         self.editor_state.editor = Some(Editor::new(sub));
         self.editor_state.path = path.clone();
+        self.editor_state.detected_encoding = None;
+        if !self.config.encoding_target.trim().is_empty() {
+            self.editor_state.save_encoding = self.config.encoding_target.clone();
+        }
         self.editor_state.dirty = false;
         self.editor_state.selected = None;
         self.editor_state.issues.clear();
@@ -1285,8 +1924,11 @@ impl SubDownloaderApp {
     }
 
     fn load_editor_path(&mut self, path: PathBuf) {
-        match Subtitle::from_path(&path) {
-            Ok(sub) => self.load_editor_subtitle(sub, Some(path)),
+        match read_subtitle_detecting(&path) {
+            Ok((sub, encoding, confidence)) => {
+                self.load_editor_subtitle(sub, Some(path));
+                self.editor_state.detected_encoding = Some((encoding, confidence));
+            }
             Err(e) => self.log(format!("Could not open {}: {e}", path.display())),
         }
     }
@@ -1395,11 +2037,42 @@ impl SubDownloaderApp {
         let mut to_save = clone_subtitle(editor.subtitle());
         let config = self.config.clone();
         apply_stamp_config(&config, &mut to_save);
-        match to_save.save_to(&target, format) {
-            Ok(()) => {
+        // Save in the chosen encoding (Save As dropdown; defaults to the
+        // configured target), honouring the BOM setting.
+        let save_encoding = st.save_encoding.clone();
+        let text = to_save.to_format_string(format);
+        let encoded = sd_encoding::encode(
+            &text,
+            &save_encoding,
+            &sd_encoding::ConvertOptions {
+                bom: config.encoding_bom,
+                ..Default::default()
+            },
+        );
+        let result = encoded.and_then(|enc| {
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+                }
+            }
+            std::fs::write(&target, &enc.bytes)
+                .map_err(|e| format!("could not write {}: {e}", target.display()))?;
+            Ok(enc.loss_count)
+        });
+        match result {
+            Ok(loss_count) => {
                 st.path = Some(target.clone());
                 st.dirty = false;
-                self.log(format!("Saved {}", target.display()));
+                st.detected_encoding = Some((save_encoding.clone(), 100));
+                if loss_count > 0 {
+                    self.log(format!(
+                        "Saved {} as {save_encoding} — {loss_count} character(s) could not be represented",
+                        target.display()
+                    ));
+                } else {
+                    self.log(format!("Saved {} as {save_encoding}", target.display()));
+                }
                 true
             }
             Err(e) => {
@@ -1407,6 +2080,186 @@ impl SubDownloaderApp {
                 false
             }
         }
+    }
+
+    // ------------------------------------------------- encoding converter
+
+    /// Add files/folders to the Encoding Converter table. Explicit files
+    /// are always accepted; folders are scanned (recursively when the
+    /// toggle is on) and filtered to subtitle/text extensions.
+    fn add_encoding_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                collect_encoding_files(&path, self.encoding.recursive, &mut files);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+        files.sort();
+        let mut added = 0usize;
+        for file in files {
+            if self.encoding.rows.iter().any(|r| r.path == file) {
+                continue;
+            }
+            match EncodingRow::from_path(file) {
+                Ok(row) => {
+                    self.encoding.rows.push(row);
+                    added += 1;
+                }
+                Err(e) => self.log(e),
+            }
+        }
+        if added > 0 {
+            self.log(format!(
+                "Encoding Converter: added {added} file(s) — {} total",
+                self.encoding.rows.len()
+            ));
+        }
+    }
+
+    /// Convert all rows (or one row when `only` is set, with `force` for
+    /// the per-row "Convert anyway"). Low-confidence rows are skipped and
+    /// marked as needing confirmation. Runs on a worker thread.
+    fn start_encoding_convert(&mut self, only: Option<PathBuf>, force: bool) {
+        if self.encoding.converting {
+            return;
+        }
+        if self.encoding.output_mode == EncOutputMode::OutputFolder
+            && self.encoding.output_folder.is_none()
+        {
+            self.encoding.summary = "Choose an output folder first.".into();
+            self.log("Encoding conversion: no output folder chosen".into());
+            return;
+        }
+        let threshold = self.config.encoding_low_confidence_threshold;
+        let mut jobs: Vec<EncodingJob> = Vec::new();
+        let mut needs_confirmation = 0usize;
+        for row in &mut self.encoding.rows {
+            if let Some(only_path) = &only {
+                if &row.path != only_path {
+                    continue;
+                }
+            }
+            let overridden = canonical_encoding(&row.source) != canonical_encoding(&row.detected);
+            if !force && !overridden && row.confidence < threshold {
+                row.needs_confirmation = true;
+                row.status = format!("low confidence ({}%) — needs confirmation", row.confidence);
+                needs_confirmation += 1;
+                continue;
+            }
+            row.needs_confirmation = false;
+            row.status = "queued…".into();
+            jobs.push(EncodingJob {
+                path: row.path.clone(),
+                source: row.source.clone(),
+                detected: row.detected.clone(),
+                confidence: row.confidence,
+                mojibake: row.mojibake,
+                force,
+            });
+        }
+        if jobs.is_empty() {
+            self.encoding.summary = if needs_confirmation > 0 {
+                format!(
+                    "Nothing converted: {needs_confirmation} low-confidence file(s) need confirmation (use “Convert anyway” per row, or pick a source encoding)."
+                )
+            } else {
+                "Nothing to convert — add files first.".into()
+            };
+            let summary = self.encoding.summary.clone();
+            self.log(summary);
+            return;
+        }
+        if only.is_none() {
+            // A fresh Convert All starts a fresh undo batch.
+            self.encoding.last_batch_backups.clear();
+        }
+        let opts = EncodingJobOptions {
+            target: self.encoding.target.clone(),
+            bom: self.encoding.bom,
+            line_endings: self.encoding.line_endings,
+            unmappable: self.encoding.unmappable,
+            output_mode: self.encoding.output_mode,
+            suffix: self.encoding.suffix.clone(),
+            output_folder: self.encoding.output_folder.clone(),
+            skip_already_target: self.encoding.skip_already_target,
+            backup: self.config.encoding_backup,
+            threshold,
+        };
+        let total = jobs.len();
+        self.encoding.converting = true;
+        self.encoding.progress = (0, total);
+        self.encoding.summary = format!("Converting {total} file(s)…");
+        self.busy = true;
+        self.activity = Activity::Converting;
+        self.log(format!(
+            "Encoding conversion started: {total} file(s) → {}",
+            opts.target
+        ));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (mut converted, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+            for (i, job) in jobs.iter().enumerate() {
+                let _ = tx.send(WorkerMessage::EncodingProgress {
+                    done: i,
+                    total,
+                    current: job.path.display().to_string(),
+                });
+                let (status, backup, outcome) = run_encoding_job(job, &opts);
+                match outcome {
+                    EncodingOutcome::Converted => converted += 1,
+                    EncodingOutcome::Skipped => skipped += 1,
+                    EncodingOutcome::Failed => failed += 1,
+                }
+                let _ = tx.send(WorkerMessage::EncodingRowDone {
+                    path: job.path.clone(),
+                    status,
+                    backup,
+                    in_place: opts.output_mode == EncOutputMode::InPlaceBackup
+                        && matches!(outcome, EncodingOutcome::Converted),
+                });
+            }
+            let _ = tx.send(WorkerMessage::EncodingProgress {
+                done: total,
+                total,
+                current: String::new(),
+            });
+            let _ = tx.send(WorkerMessage::EncodingBatchDone {
+                converted,
+                skipped,
+                failed,
+            });
+        });
+    }
+
+    /// Restore the .bak backups of the last in-place batch.
+    fn undo_encoding_batch(&mut self) {
+        let backups = std::mem::take(&mut self.encoding.last_batch_backups);
+        if backups.is_empty() {
+            return;
+        }
+        let (mut restored, mut failed) = (0usize, 0usize);
+        for (original, bak) in &backups {
+            match std::fs::copy(bak, original).and_then(|_| std::fs::remove_file(bak)) {
+                Ok(()) => {
+                    restored += 1;
+                    if let Some(row) = self.encoding.rows.iter_mut().find(|r| &r.path == original) {
+                        row.refresh(true);
+                        row.status = "restored from .bak backup".into();
+                        row.needs_confirmation = false;
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    self.log(format!("Undo failed for {}: {e}", original.display()));
+                }
+            }
+        }
+        self.encoding.summary =
+            format!("Undo: restored {restored} file(s) from backup, {failed} failed.");
+        let summary = self.encoding.summary.clone();
+        self.log(summary);
     }
 
     // ------------------------------------------------------------- chrome
@@ -1483,6 +2336,10 @@ impl SubDownloaderApp {
                     ui.close_menu();
                     self.go_to_page(Page::Editor);
                 }
+                if ui.button(tr(&lang, "encoding_tab")).clicked() {
+                    ui.close_menu();
+                    self.go_to_page(Page::Encoding);
+                }
                 ui.separator();
                 if ui.button("Join subtitle files…").clicked() {
                     ui.close_menu();
@@ -1514,6 +2371,11 @@ impl SubDownloaderApp {
                     self.settings_section = SettingsSection::Translation;
                     self.go_to_page(Page::Settings);
                 }
+                if ui.button("Encoding…").clicked() {
+                    ui.close_menu();
+                    self.settings_section = SettingsSection::Encoding;
+                    self.go_to_page(Page::Settings);
+                }
             });
             ui.menu_button(tr(&lang, "help"), |ui| {
                 if ui.button("About").clicked() {
@@ -1528,6 +2390,7 @@ impl SubDownloaderApp {
                 (Page::Settings, tr(&lang, "settings")),
                 (Page::Translate, tr(&lang, "translate_tab")),
                 (Page::Editor, tr(&lang, "editor_tab")),
+                (Page::Encoding, tr(&lang, "encoding_tab")),
             ] {
                 let label = if page == Page::Editor && self.editor_state.dirty {
                     format!("{label} ●")
@@ -2004,6 +2867,7 @@ impl SubDownloaderApp {
                     (SettingsSection::Sites, tr(&lang, "sites")),
                     (SettingsSection::Providers, tr(&lang, "providers")),
                     (SettingsSection::Translation, tr(&lang, "translation")),
+                    (SettingsSection::Encoding, tr(&lang, "encoding")),
                     (SettingsSection::About, tr(&lang, "about")),
                 ] {
                     if ui
@@ -2027,6 +2891,7 @@ impl SubDownloaderApp {
                 SettingsSection::Sites => self.sites_ui(ui),
                 SettingsSection::Providers => self.settings_providers(ui),
                 SettingsSection::Translation => self.settings_translation(ui),
+                SettingsSection::Encoding => self.settings_encoding(ui),
                 SettingsSection::About => self.about_ui(ui),
             });
     }
@@ -2092,6 +2957,84 @@ impl SubDownloaderApp {
                 egui::TextEdit::singleline(&mut self.short_cps_settings_input).desired_width(60.0),
             );
         });
+    }
+
+    fn settings_encoding(&mut self, ui: &mut egui::Ui) {
+        ui.heading(tr(&self.config.ui_language, "encoding"));
+        ui.label(
+            "Defaults for the Encoding Converter, editor saves and \
+             auto-conversion of downloaded subtitles.",
+        );
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Default target encoding:");
+            let before = self.config.encoding_target.clone();
+            let mut filter = std::mem::take(&mut self.settings_encoding_filter);
+            encoding_combo(
+                ui,
+                "settings_encoding_target",
+                &self.encodings,
+                &mut self.config.encoding_target,
+                &mut filter,
+                true,
+            );
+            self.settings_encoding_filter = filter;
+            if self.config.encoding_target != before {
+                // Keep the converter page + editor save default in step.
+                self.encoding.target = self.config.encoding_target.clone();
+                self.editor_state.save_encoding = self.config.encoding_target.clone();
+            }
+        });
+        let bom_before = self.config.encoding_bom;
+        ui.checkbox(
+            &mut self.config.encoding_bom,
+            "Write a byte-order mark (BOM) by default",
+        );
+        if self.config.encoding_bom != bom_before {
+            self.encoding.bom = self.config.encoding_bom;
+        }
+        ui.checkbox(
+            &mut self.config.encoding_auto_convert_downloads,
+            "Auto-convert downloaded subtitles to the target encoding",
+        );
+        ui.checkbox(
+            &mut self.config.encoding_backup,
+            "Keep a .bak backup when converting in place",
+        );
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Low-confidence threshold:");
+            ui.add(
+                egui::Slider::new(&mut self.config.encoding_low_confidence_threshold, 0..=100)
+                    .suffix("%"),
+            );
+        });
+        ui.small(
+            "Detections below this confidence are not converted automatically; \
+             they wait for your confirmation in the Encoding Converter.",
+        );
+        ui.separator();
+        ui.strong("Default output mode");
+        let mode_before = self.config.encoding_output_mode.clone();
+        for (value, label) in [
+            ("in_place_backup", "In place, with .bak backup"),
+            ("suffix", "Same folder, with suffix (e.g. movie.utf8.srt)"),
+            ("output_folder", "Output folder"),
+        ] {
+            ui.radio_value(
+                &mut self.config.encoding_output_mode,
+                value.to_string(),
+                label,
+            );
+        }
+        if self.config.encoding_output_mode != mode_before {
+            self.encoding.output_mode =
+                EncOutputMode::from_config(&self.config.encoding_output_mode);
+        }
+        ui.separator();
+        ui.small(
+            "Changes apply immediately in this session; press “Save settings” to persist them.",
+        );
     }
 
     fn settings_providers(&mut self, ui: &mut egui::Ui) {
@@ -2488,6 +3431,327 @@ impl SubDownloaderApp {
         Some(out)
     }
 
+    fn encoding_page(&mut self, ui: &mut egui::Ui) {
+        let lang = self.config.ui_language.clone();
+        ui.heading(tr(&lang, "encoding_tab"));
+        ui.label(
+            "Convert subtitle/text files between encodings (e.g. windows-1256 → utf-8). \
+             Detection runs when a file is added; check the preview before converting.",
+        );
+        // ---- add / clear / undo ----
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_sized([150.0, 34.0], egui::Button::new(tr(&lang, "add_files")))
+                .clicked()
+            {
+                if let Some(files) = rfd::FileDialog::new()
+                    .add_filter("Subtitles & text", ENCODING_EXTENSIONS)
+                    .add_filter("All files", &["*"])
+                    .pick_files()
+                {
+                    self.add_encoding_paths(files);
+                }
+            }
+            if ui
+                .add_sized([150.0, 34.0], egui::Button::new(tr(&lang, "add_folder")))
+                .clicked()
+            {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.add_encoding_paths(vec![folder]);
+                }
+            }
+            ui.checkbox(&mut self.encoding.recursive, "Include subfolders");
+            if ui
+                .add_enabled(
+                    !self.encoding.rows.is_empty() && !self.encoding.converting,
+                    egui::Button::new(tr(&lang, "clear")),
+                )
+                .clicked()
+            {
+                self.encoding.rows.clear();
+                self.encoding.summary.clear();
+            }
+            let undo_count = self.encoding.last_batch_backups.len();
+            if ui
+                .add_enabled(
+                    undo_count > 0 && !self.encoding.converting,
+                    egui::Button::new(format!("Undo last batch ({undo_count} backup(s))")),
+                )
+                .clicked()
+            {
+                self.undo_encoding_batch();
+            }
+        });
+        ui.small(
+            "…or drag & drop files/folders onto this page. Folder scans pick up: \
+             srt, vtt, ass, ssa, sbv, sub, ttml, dfxp, mpl2, jss, txt, html, htm, xml.",
+        );
+        ui.separator();
+        // ---- conversion controls ----
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Target encoding:");
+            let mut filter = std::mem::take(&mut self.encoding.target_filter);
+            encoding_combo(
+                ui,
+                "encoding_target",
+                &self.encodings,
+                &mut self.encoding.target,
+                &mut filter,
+                true,
+            );
+            self.encoding.target_filter = filter;
+            ui.checkbox(&mut self.encoding.bom, "BOM");
+            ui.label("Line endings:");
+            egui::ComboBox::from_id_salt("encoding_line_endings")
+                .selected_text(match self.encoding.line_endings {
+                    EncLineEndings::Keep => "Keep",
+                    EncLineEndings::Crlf => "CRLF (Windows)",
+                    EncLineEndings::Lf => "LF (Unix)",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.encoding.line_endings,
+                        EncLineEndings::Keep,
+                        "Keep",
+                    );
+                    ui.selectable_value(
+                        &mut self.encoding.line_endings,
+                        EncLineEndings::Crlf,
+                        "CRLF (Windows)",
+                    );
+                    ui.selectable_value(
+                        &mut self.encoding.line_endings,
+                        EncLineEndings::Lf,
+                        "LF (Unix)",
+                    );
+                });
+            ui.label("Unmappable chars:");
+            egui::ComboBox::from_id_salt("encoding_unmappable")
+                .selected_text(match self.encoding.unmappable {
+                    EncUnmappable::ReplaceQuestion => "Replace with ?",
+                    EncUnmappable::HtmlEntity => "HTML entity (&#…;)",
+                    EncUnmappable::Skip => "Skip",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.encoding.unmappable,
+                        EncUnmappable::ReplaceQuestion,
+                        "Replace with ?",
+                    );
+                    ui.selectable_value(
+                        &mut self.encoding.unmappable,
+                        EncUnmappable::HtmlEntity,
+                        "HTML entity (&#…;)",
+                    );
+                    ui.selectable_value(&mut self.encoding.unmappable, EncUnmappable::Skip, "Skip");
+                });
+            ui.checkbox(
+                &mut self.encoding.skip_already_target,
+                "Skip files already in target encoding",
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Output:");
+            ui.radio_value(
+                &mut self.encoding.output_mode,
+                EncOutputMode::InPlaceBackup,
+                if self.config.encoding_backup {
+                    "In place (with .bak backup)"
+                } else {
+                    "In place (backup off in Settings)"
+                },
+            );
+            ui.radio_value(
+                &mut self.encoding.output_mode,
+                EncOutputMode::Suffix,
+                "Same folder + suffix",
+            );
+            ui.add_enabled(
+                self.encoding.output_mode == EncOutputMode::Suffix,
+                egui::TextEdit::singleline(&mut self.encoding.suffix).desired_width(70.0),
+            );
+            ui.radio_value(
+                &mut self.encoding.output_mode,
+                EncOutputMode::OutputFolder,
+                "Output folder",
+            );
+            if ui
+                .add_enabled(
+                    self.encoding.output_mode == EncOutputMode::OutputFolder,
+                    egui::Button::new("Choose folder…"),
+                )
+                .clicked()
+            {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.encoding.output_folder = Some(folder);
+                }
+            }
+            if self.encoding.output_mode == EncOutputMode::OutputFolder {
+                match &self.encoding.output_folder {
+                    Some(folder) => {
+                        ui.label(folder.display().to_string());
+                    }
+                    None => {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 160, 40),
+                            "(no folder chosen)",
+                        );
+                    }
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let can_convert = !self.encoding.rows.is_empty() && !self.encoding.converting;
+            if ui
+                .add_enabled(
+                    can_convert,
+                    egui::Button::new(tr(&lang, "convert_all")).min_size(egui::vec2(170.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.start_encoding_convert(None, false);
+            }
+            if self.encoding.converting {
+                let (done, total) = self.encoding.progress;
+                let frac = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(260.0)
+                        .text(format!("{done}/{total} files")),
+                );
+                ui.spinner();
+            }
+            ui.small(format!(
+                "{} file(s) · low-confidence threshold {}% (Settings → Encoding)",
+                self.encoding.rows.len(),
+                self.config.encoding_low_confidence_threshold
+            ));
+        });
+        if !self.encoding.summary.is_empty() {
+            ui.strong(&self.encoding.summary);
+        }
+        ui.separator();
+        // ---- file table ----
+        if self.encoding.rows.is_empty() {
+            ui.label(
+                "No files yet — use Add Files… / Add Folder… above, or drag & drop files here.",
+            );
+            return;
+        }
+        let threshold = self.config.encoding_low_confidence_threshold;
+        let converting = self.encoding.converting;
+        let encodings = self.encodings.clone();
+        let mut rows = std::mem::take(&mut self.encoding.rows);
+        enum RowAction {
+            Remove(PathBuf),
+            ConvertAnyway(PathBuf),
+        }
+        let mut actions: Vec<RowAction> = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("encoding_rows")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("encoding_grid")
+                    .striped(true)
+                    .num_columns(7)
+                    .min_col_width(105.0)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        for header in [
+                            "File",
+                            "Size",
+                            "Detected",
+                            "Source encoding",
+                            "Preview",
+                            "Status / result",
+                            "",
+                        ] {
+                            ui.strong(header);
+                        }
+                        ui.end_row();
+                        for row in &mut rows {
+                            let name = row
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| row.path.display().to_string());
+                            ui.label(name).on_hover_text(row.path.display().to_string());
+                            ui.label(format_bytes(row.size));
+                            ui.vertical(|ui| {
+                                let hover = if row.alternatives.is_empty() {
+                                    row.reason.clone()
+                                } else {
+                                    format!("{}\nAlternatives: {}", row.reason, row.alternatives)
+                                };
+                                ui.colored_label(
+                                    detection_color(row.confidence, threshold),
+                                    format!("{} ({}%)", row.detected, row.confidence),
+                                )
+                                .on_hover_text(hover);
+                                if row.mojibake {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(220, 140, 40),
+                                        "double-encoded — will fix",
+                                    );
+                                }
+                            });
+                            let source_before = row.source.clone();
+                            encoding_combo(
+                                ui,
+                                &format!("encoding_source_{}", row.path.display()),
+                                &encodings,
+                                &mut row.source,
+                                &mut row.source_filter,
+                                false,
+                            );
+                            if row.source != source_before {
+                                row.refresh(false);
+                                row.needs_confirmation = false;
+                                if row.status.starts_with("low confidence") {
+                                    row.status.clear();
+                                }
+                            }
+                            ui.small(visual_rtl_lines(&row.preview));
+                            ui.vertical(|ui| {
+                                if row.status.is_empty() {
+                                    ui.small("ready");
+                                } else {
+                                    ui.label(&row.status);
+                                }
+                                if row.needs_confirmation && !converting {
+                                    if ui.small_button("Convert anyway").clicked() {
+                                        actions.push(RowAction::ConvertAnyway(row.path.clone()));
+                                    }
+                                }
+                            });
+                            if ui
+                                .add_enabled(!converting, egui::Button::new("Remove"))
+                                .on_hover_text("Remove from list")
+                                .clicked()
+                            {
+                                actions.push(RowAction::Remove(row.path.clone()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        self.encoding.rows = rows;
+        for action in actions {
+            match action {
+                RowAction::Remove(path) => {
+                    self.encoding.rows.retain(|r| r.path != path);
+                }
+                RowAction::ConvertAnyway(path) => {
+                    self.start_encoding_convert(Some(path), true);
+                }
+            }
+        }
+    }
+
     fn translate_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Translate / Convert");
         ui.horizontal_wrapped(|ui| {
@@ -2505,6 +3769,15 @@ impl SubDownloaderApp {
                         .map(|s| s.cues.len())
                         .unwrap_or(0);
                     ui.label(format!("{} ({n} cue(s))", p.display()));
+                    if let Some((encoding, confidence)) = &self.translate.detected_encoding {
+                        ui.colored_label(
+                            detection_color(
+                                *confidence,
+                                self.config.encoding_low_confidence_threshold,
+                            ),
+                            format!("Encoding: {encoding} ({confidence}%)"),
+                        );
+                    }
                 }
                 None => {
                     ui.label("No file open yet.");
@@ -2831,6 +4104,18 @@ impl SubDownloaderApp {
                 info.overlaps
             ));
         }
+        if let Some((encoding, confidence)) = &self.editor_state.detected_encoding {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    detection_color(*confidence, self.config.encoding_low_confidence_threshold),
+                    format!("Encoding: {encoding} ({confidence}%)"),
+                );
+                ui.small(format!(
+                    "Saving writes {} (change beside Save As…).",
+                    self.editor_state.save_encoding
+                ));
+            });
+        }
         self.sync_panel_ui(ui);
 
         // Toolbar.
@@ -2906,6 +4191,17 @@ impl SubDownloaderApp {
                 &mut self.editor_state.save_format,
                 false,
             );
+            ui.label("Save encoding:");
+            let mut filter = std::mem::take(&mut self.editor_state.save_encoding_filter);
+            encoding_combo(
+                ui,
+                "editor_save_encoding",
+                &self.encodings,
+                &mut self.editor_state.save_encoding,
+                &mut filter,
+                true,
+            );
+            self.editor_state.save_encoding_filter = filter;
             if ui.button(tr(&self.config.ui_language, "save")).clicked() {
                 toolbar_action = Some(EditorToolbarAction::Save);
             }
@@ -3974,7 +5270,10 @@ impl eframe::App for SubDownloaderApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && self.page == Page::Encoding {
+            // On the Encoding page, drops go to the converter table.
+            self.add_encoding_paths(dropped);
+        } else if !dropped.is_empty() {
             let (subs, others): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
@@ -4060,6 +5359,12 @@ impl eframe::App for SubDownloaderApp {
                     .show(ui, |ui| self.translate_page(ui));
             }
             Page::Editor => self.editor_page(ui),
+            Page::Encoding => {
+                egui::ScrollArea::vertical()
+                    .id_salt("encoding_page")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.encoding_page(ui));
+            }
         });
 
         // ---- About window ----
@@ -4159,6 +5464,114 @@ mod tests {
         );
         assert_eq!(parse_glossary(&format_glossary(&parsed)), parsed);
         assert!(parse_glossary("").is_empty());
+    }
+
+    #[test]
+    fn encoding_helpers() {
+        // Confidence colours: green ≥85, amber ≥threshold, red below.
+        assert_eq!(
+            detection_color(92, 60),
+            egui::Color32::from_rgb(50, 170, 80)
+        );
+        assert_eq!(
+            detection_color(70, 60),
+            egui::Color32::from_rgb(220, 160, 40)
+        );
+        assert_eq!(
+            detection_color(40, 60),
+            egui::Color32::from_rgb(210, 80, 60)
+        );
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(preview_snippet("one\ntwo\nthree\nfour"), "one\ntwo\nthree");
+        assert!(has_encoding_extension(std::path::Path::new("a/b.srt")));
+        assert!(has_encoding_extension(std::path::Path::new("a/b.HTML")));
+        assert!(!has_encoding_extension(std::path::Path::new("a/b.mkv")));
+        assert_eq!(EncOutputMode::from_config("suffix"), EncOutputMode::Suffix);
+        assert_eq!(
+            EncOutputMode::from_config("output_folder"),
+            EncOutputMode::OutputFolder
+        );
+        assert_eq!(
+            EncOutputMode::from_config("nonsense"),
+            EncOutputMode::InPlaceBackup
+        );
+        let encodings = load_encodings();
+        assert!(encodings.iter().any(|e| e.name == "utf-8"));
+        assert_eq!(encoding_label(&encodings, "utf-8"), "utf-8 (65001)");
+    }
+
+    #[test]
+    fn encoding_job_in_place_backup_skip_and_low_confidence() {
+        let dir = std::env::temp_dir().join(format!("sd-gui-encoding-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movie.srt");
+        // "café" in windows-1252.
+        std::fs::write(&path, b"1\n00:00:01,000 --> 00:00:02,000\ncaf\xe9\n").unwrap();
+        let opts = EncodingJobOptions {
+            target: "utf-8".into(),
+            bom: false,
+            line_endings: EncLineEndings::Keep,
+            unmappable: EncUnmappable::ReplaceQuestion,
+            output_mode: EncOutputMode::InPlaceBackup,
+            suffix: ".utf8".into(),
+            output_folder: None,
+            skip_already_target: true,
+            backup: true,
+            threshold: 60,
+        };
+        let job = EncodingJob {
+            path: path.clone(),
+            source: "windows-1252".into(),
+            detected: "windows-1252".into(),
+            confidence: 90,
+            mojibake: false,
+            force: false,
+        };
+        let (status, backup, outcome) = run_encoding_job(&job, &opts);
+        assert!(status.starts_with("converted"), "{status}");
+        assert!(matches!(outcome, EncodingOutcome::Converted));
+        let (original, bak) = backup.expect("backup pair");
+        assert_eq!(original, path);
+        assert!(bak.exists());
+        let converted = std::fs::read_to_string(&path).unwrap();
+        assert!(converted.contains("café"), "{converted}");
+        // Undo path: restoring the .bak brings the original bytes back.
+        std::fs::copy(&bak, &original).unwrap();
+        assert!(std::fs::read(&path).unwrap().contains(&0xe9));
+
+        // Already-target files are skipped.
+        let skip_job = EncodingJob {
+            source: "utf-8".into(),
+            detected: "utf-8".into(),
+            confidence: 98,
+            ..EncodingJob {
+                path: path.clone(),
+                source: String::new(),
+                detected: String::new(),
+                confidence: 0,
+                mojibake: false,
+                force: false,
+            }
+        };
+        let (status, _, outcome) = run_encoding_job(&skip_job, &opts);
+        assert!(status.contains("already utf-8"), "{status}");
+        assert!(matches!(outcome, EncodingOutcome::Skipped));
+
+        // Low-confidence detections need confirmation unless forced.
+        let low_job = EncodingJob {
+            path: path.clone(),
+            source: "windows-1252".into(),
+            detected: "windows-1252".into(),
+            confidence: 30,
+            mojibake: false,
+            force: false,
+        };
+        let (status, _, outcome) = run_encoding_job(&low_job, &opts);
+        assert!(status.contains("needs confirmation"), "{status}");
+        assert!(matches!(outcome, EncodingOutcome::Skipped));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

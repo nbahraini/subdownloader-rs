@@ -11,6 +11,7 @@ members = [
     "crates/sd-release",
     "crates/sd-scraper",
     "crates/sd-subtitle",
+    "crates/sd-encoding",
     "crates/sd-translate",
     "crates/sd-engine",
     "crates/sd-cli",
@@ -19,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -39,6 +40,7 @@ md-5 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 encoding_rs = "0.8"
+chardetng = "0.1"
 scraper = "0.22"
 regex = "1"
 eframe = "0.29"

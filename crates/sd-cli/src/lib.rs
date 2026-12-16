@@ -24,6 +24,8 @@ pub enum Mode {
     Join,
     Split,
     Info,
+    DetectEncoding,
+    EncodingConvert,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -69,6 +71,25 @@ pub struct CliArgs {
     pub sync_points: Vec<(usize, i64)>,
     pub stamp: Option<String>,
     pub repair: bool,
+    /// Files/folders for --detect-encoding / --encoding-convert
+    /// (positional paths are merged in too).
+    pub encoding_files: Vec<PathBuf>,
+    /// --from for --encoding-convert: `auto` or an encoding name.
+    /// (`from_lang` is honoured as a fallback, same flag.)
+    pub encoding_from: Option<String>,
+    /// --to / --to-encoding target encoding. For --convert this is
+    /// the output encoding (default utf-8); for --encoding-convert
+    /// the conversion target (default utf-8). (`to_lang` fallback.)
+    pub encoding_to: Option<String>,
+    pub encoding_bom: Option<bool>,
+    /// keep | crlf | lf
+    pub encoding_line_endings: Option<String>,
+    pub encoding_out_dir: Option<PathBuf>,
+    pub encoding_suffix: Option<String>,
+    pub encoding_in_place: bool,
+    pub encoding_backup: Option<bool>,
+    pub encoding_force: bool,
+    pub encoding_threshold: Option<u8>,
     pub help: bool,
     pub version: bool,
 }
@@ -112,8 +133,9 @@ ADDED FLAGS:
         --subtitle <PATH>     Subtitle file for --upload (default: paired file)
         --list-sites          List configured scraper sites and exit
         --site <NAME>         Restrict scraping to this site (repeatable)
-        --convert-utf8        Convert downloaded subtitles to UTF-8 (default)
-        --no-convert-utf8     Keep original encoding
+        --convert-utf8        Auto-convert downloaded subtitles to the
+                              configured target encoding (default: on, utf-8)
+        --no-convert-utf8     Keep original encoding of downloads
         --find-best           Search and show only the best match per language
                               (score, confidence, match reasons; no download)
 
@@ -134,6 +156,35 @@ TRANSLATE / CONVERT (free online translation; text is sent to the service):
         --fps-from <FPS> --fps-to <FPS>
                               Rescale timings between frame rates
         --strip-tags          Remove formatting tags in output
+
+ENCODING TOOLS:
+        --detect-encoding <FILE>...
+                              Print detected encoding, confidence,
+                              alternatives and reason for each file
+        --encoding-convert <FILE>...
+                              Batch-convert text/subtitle files between
+                              encodings (folders: subtitle/txt/html/xml
+                              files; explicit files: any extension)
+        --from <auto|ENC>     Source encoding (default: auto-detect)
+        --to <ENC>            Target encoding (default: utf-8)
+        --to-encoding <ENC>   Same as --to here; with --convert, the
+                              output file encoding (default: utf-8)
+        --bom / --no-bom      Write / omit a byte-order mark
+        --line-endings <keep|crlf|lf>
+                              Line endings in converted output
+        --out-dir <DIR>       Write converted files under DIR
+                              (folder structure preserved)
+        --suffix <.utf8>      Write alongside as NAME.utf8.srt
+        --in-place            Convert in place (default output mode
+                              comes from config: in_place_backup)
+        --backup / --no-backup
+                              Keep a .bak copy when converting in place
+        --recursive           Walk folders recursively
+        --force               Convert even low-confidence detections
+        --threshold <0-100>   Low-confidence threshold (default: config, 60)
+                              Already-target and low-confidence files are
+                              skipped; summary counts are printed and the
+                              exit code is nonzero if any file failed.
 
 TIME ADJUSTER TOOLS:
         --sync-one <CUE=TIME> One-point sync: cue N (1-based) should start at
@@ -166,6 +217,10 @@ EXAMPLES:
     subdownloader --join CD1.srt CD2.srt --out Movie.srt
     subdownloader --split Movie.srt --split-at 00:45:00 --rezero
     subdownloader --info Movie.mkv
+    subdownloader --detect-encoding Movie.fa.srt
+    subdownloader --encoding-convert ~/Subs --recursive --to utf-8
+    subdownloader --encoding-convert Movie.fa.srt --from windows-1256 --suffix .utf8
+    subdownloader --convert Movie.srt --to-format srt --to-encoding windows-1256 --out Movie.fa.srt
 
 Scraper sites (public pages) are primary; built-in definitions ship
 disabled/unverified until you enable + test them (GUI Settings > Sites).
@@ -242,6 +297,19 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     out.tool_file = Some(PathBuf::from(value));
                 }
                 "--stamp" => out.stamp = Some(value.to_string()),
+                "--detect-encoding" => {
+                    out.mode = Mode::DetectEncoding;
+                    out.encoding_files.push(PathBuf::from(value));
+                }
+                "--encoding-convert" => {
+                    out.mode = Mode::EncodingConvert;
+                    out.encoding_files.push(PathBuf::from(value));
+                }
+                "--to-encoding" => out.encoding_to = Some(value.to_ascii_lowercase()),
+                "--line-endings" => out.encoding_line_endings = Some(parse_line_endings(value)?),
+                "--out-dir" => out.encoding_out_dir = Some(PathBuf::from(value)),
+                "--suffix" => out.encoding_suffix = Some(value.to_string()),
+                "--threshold" => out.encoding_threshold = Some(parse_threshold(value)?),
                 "--sync-one" => out.sync_points.push(parse_sync_point(value)?),
                 "--sync-two" => {
                     for part in value.split(',') {
@@ -383,6 +451,44 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     out.tool_file = Some(PathBuf::from(next(&mut i, "--info")?));
                 }
                 "--site" => out.sites.push(next(&mut i, "--site")?),
+                "--detect-encoding" | "--encoding-convert" => {
+                    out.mode = if arg == "--detect-encoding" {
+                        Mode::DetectEncoding
+                    } else {
+                        Mode::EncodingConvert
+                    };
+                    // Consume following non-flag paths (like --join);
+                    // zero is allowed here, positional paths after
+                    // other flags are merged in at run time.
+                    while let Some(p) = args.get(i + 1) {
+                        if p.starts_with('-') && p.len() > 1 {
+                            break;
+                        }
+                        out.encoding_files.push(PathBuf::from(p));
+                        i += 1;
+                    }
+                }
+                "--to-encoding" => {
+                    out.encoding_to = Some(next(&mut i, "--to-encoding")?.to_ascii_lowercase())
+                }
+                "--bom" => out.encoding_bom = Some(true),
+                "--no-bom" => out.encoding_bom = Some(false),
+                "--line-endings" => {
+                    let v = next(&mut i, "--line-endings")?;
+                    out.encoding_line_endings = Some(parse_line_endings(&v)?);
+                }
+                "--out-dir" => {
+                    out.encoding_out_dir = Some(PathBuf::from(next(&mut i, "--out-dir")?))
+                }
+                "--suffix" => out.encoding_suffix = Some(next(&mut i, "--suffix")?),
+                "--in-place" => out.encoding_in_place = true,
+                "--backup" => out.encoding_backup = Some(true),
+                "--no-backup" => out.encoding_backup = Some(false),
+                "--force" => out.encoding_force = true,
+                "--threshold" => {
+                    let v = next(&mut i, "--threshold")?;
+                    out.encoding_threshold = Some(parse_threshold(&v)?);
+                }
                 other if other.starts_with('-') && other.len() > 1 => {
                     // Combined short flags like -cq or -cD.
                     if other[1..].chars().all(|c| "gcDULiqd".contains(c)) {
@@ -418,6 +524,25 @@ fn add_languages(out: &mut CliArgs, value: &str) {
             out.languages.push(code);
         }
     }
+}
+
+fn parse_line_endings(value: &str) -> Result<String, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "keep" | "crlf" | "lf" => Ok(value.to_ascii_lowercase()),
+        other => Err(format!(
+            "--line-endings must be keep|crlf|lf, not '{other}'"
+        )),
+    }
+}
+
+fn parse_threshold(value: &str) -> Result<u8, String> {
+    let n: u8 = value
+        .parse()
+        .map_err(|_| "--threshold needs a number 0-100".to_string())?;
+    if n > 100 {
+        return Err("--threshold needs a number 0-100".into());
+    }
+    Ok(n)
 }
 
 /// True when these args should run the CLI instead of the GUI.
@@ -457,6 +582,7 @@ fn apply_to_config(args: &CliArgs, config: &mut AppConfig) {
     }
     if let Some(c) = args.convert_to_utf8 {
         config.convert_to_utf8 = c;
+        config.encoding_auto_convert_downloads = c;
     }
     if !args.sites.is_empty() {
         config.site_filter = args.sites.clone();
@@ -506,7 +632,13 @@ pub fn run(args: CliArgs) -> i32 {
     }
     if matches!(
         args.mode,
-        Mode::Translate | Mode::Convert | Mode::Join | Mode::Split | Mode::Info
+        Mode::Translate
+            | Mode::Convert
+            | Mode::Join
+            | Mode::Split
+            | Mode::Info
+            | Mode::DetectEncoding
+            | Mode::EncodingConvert
     ) {
         let mut config = AppConfig::load();
         apply_to_config(&args, &mut config);
@@ -515,6 +647,8 @@ pub fn run(args: CliArgs) -> i32 {
             Mode::Convert => run_convert(&args, &config),
             Mode::Join => run_join(&args, &config),
             Mode::Split => run_split(&args, &config),
+            Mode::DetectEncoding => run_detect_encoding(&args, &config),
+            Mode::EncodingConvert => run_encoding_convert(&args, &config),
             _ => run_info(&args, &config),
         };
     }
@@ -545,7 +679,13 @@ pub fn run(args: CliArgs) -> i32 {
     match args.mode {
         Mode::Hash => run_hash(&args, &config),
         Mode::FindBest => run_find_best(&args, &config, &registry, &progress),
-        Mode::Translate | Mode::Convert | Mode::Join | Mode::Split | Mode::Info => {
+        Mode::Translate
+        | Mode::Convert
+        | Mode::Join
+        | Mode::Split
+        | Mode::Info
+        | Mode::DetectEncoding
+        | Mode::EncodingConvert => {
             unreachable!("handled above")
         }
         Mode::List => run_list(&args, &config, &registry, &progress),
@@ -822,7 +962,7 @@ fn parse_out_format(
     }
 }
 
-fn run_convert(args: &CliArgs, _config: &AppConfig) -> i32 {
+fn run_convert(args: &CliArgs, config: &AppConfig) -> i32 {
     let Some(input) = &args.tool_file else {
         eprintln!("--convert needs a subtitle file");
         return 2;
@@ -883,7 +1023,7 @@ fn run_convert(args: &CliArgs, _config: &AppConfig) -> i32 {
         sub.sort_by_time();
     }
     if args.fix_short_lines {
-        let fixed = sub.fix_short_lines(_config.short_line_max_cps, 80);
+        let fixed = sub.fix_short_lines(config.short_line_max_cps, 80);
         println!("Extended {fixed} too-short cue(s)");
     }
     if args.shift_ms != 0 {
@@ -910,6 +1050,50 @@ fn run_convert(args: &CliArgs, _config: &AppConfig) -> i32 {
         eprintln!("Output would overwrite the input; pass --out <path> or a different --to-format");
         return 2;
     }
+    // --to-encoding ENC (default utf-8): write the rendered subtitle
+    // in that encoding instead of plain UTF-8.
+    if args.encoding_to.is_some()
+        || args.encoding_bom.is_some()
+        || args.encoding_line_endings.is_some()
+    {
+        let target = args.encoding_to.as_deref().unwrap_or("utf-8");
+        let Some(info) = sd_encoding::encoding_by_name(target) else {
+            eprintln!("Unknown encoding '{target}' (see --detect-encoding / GUI encoding list)");
+            return 2;
+        };
+        let options = sd_encoding::ConvertOptions {
+            bom: args.encoding_bom.unwrap_or(config.encoding_bom),
+            line_endings: line_endings_option(args),
+            unmappable: sd_encoding::UnmappablePolicy::ReplaceQuestion,
+        };
+        let text = sub.to_format_string(format);
+        return match sd_encoding::encode(&text, &info.name, &options) {
+            Ok(encoded) => match std::fs::write(&out, &encoded.bytes) {
+                Ok(()) => {
+                    println!(
+                        "Converted {} cue(s) -> {} ({}{})",
+                        sub.cues.len(),
+                        out.display(),
+                        info.name,
+                        if encoded.loss_count > 0 {
+                            format!(", {} character(s) not representable", encoded.loss_count)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Cannot write {}: {e}", out.display());
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("Cannot encode as {}: {e}", info.name);
+                1
+            }
+        };
+    }
     match sub.save_to(&out, format) {
         Ok(()) => {
             println!("Converted {} cue(s) -> {}", sub.cues.len(), out.display());
@@ -919,6 +1103,421 @@ fn run_convert(args: &CliArgs, _config: &AppConfig) -> i32 {
             eprintln!("Cannot write {}: {e}", out.display());
             1
         }
+    }
+}
+
+fn line_endings_option(args: &CliArgs) -> sd_encoding::LineEndings {
+    match args.encoding_line_endings.as_deref() {
+        Some("crlf") => sd_encoding::LineEndings::Crlf,
+        Some("lf") => sd_encoding::LineEndings::Lf,
+        _ => sd_encoding::LineEndings::Keep,
+    }
+}
+
+// ---------------------------------------------------------- encoding tools
+
+/// Extensions picked up when walking a folder for encoding tools:
+/// subtitle formats plus plain text / HTML / XML.
+pub const ENCODING_WALK_EXTENSIONS: &[&str] = &[
+    "srt", "sub", "ass", "ssa", "vtt", "sbv", "ttml", "dfxp", "mpl2", "jss", "txt", "html", "htm",
+    "xml",
+];
+
+fn encoding_walkable(path: &std::path::Path) -> bool {
+    path.extension()
+        .map(|e| {
+            ENCODING_WALK_EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())
+        })
+        .unwrap_or(false)
+}
+
+/// Expand inputs for the encoding tools into (file, relative path)
+/// pairs. Explicit files are taken as-is, whatever their extension;
+/// folders contribute their walkable files (top level only, or the
+/// whole tree with `recursive`), with paths relative to the folder
+/// so `--out-dir` can preserve the structure. Missing inputs are
+/// returned as error strings. Results are sorted and de-duplicated.
+pub fn collect_encoding_files(
+    inputs: &[PathBuf],
+    recursive: bool,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut errors = Vec::new();
+    fn walk(
+        dir: &std::path::Path,
+        root: &std::path::Path,
+        recursive: bool,
+        files: &mut Vec<(PathBuf, PathBuf)>,
+        errors: &mut Vec<String>,
+    ) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}: {e}", dir.display()));
+                return;
+            }
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                if recursive {
+                    walk(&path, root, recursive, files, errors);
+                }
+            } else if encoding_walkable(&path) {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|r| r.to_path_buf())
+                    .unwrap_or_else(|_| {
+                        path.file_name()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| path.clone())
+                    });
+                files.push((path, rel));
+            }
+        }
+    }
+    for input in inputs {
+        if input.is_dir() {
+            walk(input, input, recursive, &mut files, &mut errors);
+        } else if input.is_file() {
+            let rel = input
+                .file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            files.push((input.clone(), rel));
+        } else {
+            errors.push(format!("{}: no such file or folder", input.display()));
+        }
+    }
+    files.sort();
+    files.dedup_by(|a, b| a.0 == b.0);
+    (files, errors)
+}
+
+/// Options for one `--encoding-convert` batch.
+#[derive(Clone)]
+pub struct EncodingConvertOptions {
+    /// Source encoding name, or `None` for auto-detect.
+    pub from: Option<String>,
+    /// Target encoding name (canonical, e.g. `utf-8`).
+    pub to: String,
+    pub bom: bool,
+    pub line_endings: sd_encoding::LineEndings,
+    pub out_dir: Option<PathBuf>,
+    pub suffix: Option<String>,
+    pub in_place: bool,
+    pub backup: bool,
+    pub recursive: bool,
+    pub force: bool,
+    pub threshold: u8,
+    /// Config default when no output flag is given:
+    /// `in_place_backup` | `suffix` | `output_folder`.
+    pub output_mode: String,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EncodingSummary {
+    pub converted: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub low_confidence: usize,
+}
+
+fn suffixed_path(input: &std::path::Path, suffix: &str) -> PathBuf {
+    let suffix = if suffix.starts_with('.') {
+        suffix.to_string()
+    } else {
+        format!(".{suffix}")
+    };
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitle".into());
+    let name = match input.extension() {
+        Some(ext) => format!("{stem}{suffix}.{}", ext.to_string_lossy()),
+        None => format!("{stem}{suffix}"),
+    };
+    input.with_file_name(name)
+}
+
+fn encoding_destination(
+    input: &std::path::Path,
+    rel: &std::path::Path,
+    opts: &EncodingConvertOptions,
+) -> PathBuf {
+    if let Some(out_dir) = &opts.out_dir {
+        return out_dir.join(rel);
+    }
+    if let Some(suffix) = &opts.suffix {
+        return suffixed_path(input, suffix);
+    }
+    if opts.in_place {
+        return input.to_path_buf();
+    }
+    match opts.output_mode.as_str() {
+        "suffix" => suffixed_path(input, &format!(".{}", opts.to.replace('-', ""))),
+        "output_folder" => input
+            .parent()
+            .map(|p| p.join("converted"))
+            .unwrap_or_else(|| PathBuf::from("converted"))
+            .join(
+                input
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("subtitle")),
+            ),
+        // in_place_backup (and anything unknown): in place; the
+        // backup itself is governed by opts.backup.
+        _ => input.to_path_buf(),
+    }
+}
+
+/// Run one encoding-conversion batch, reporting each file through
+/// `log`. Already-target files are skipped; low-confidence
+/// detections are skipped (counted separately) unless `force` or an
+/// explicit source encoding was given; mojibake is fixed.
+pub fn convert_encoding_batch(
+    inputs: &[PathBuf],
+    opts: &EncodingConvertOptions,
+    log: &mut dyn FnMut(String),
+) -> EncodingSummary {
+    let mut summary = EncodingSummary::default();
+    let (files, errors) = collect_encoding_files(inputs, opts.recursive);
+    for error in errors {
+        summary.failed += 1;
+        log(format!("failed {error}"));
+    }
+    let target = sd_engine::canonical_encoding(&opts.to);
+    for (input, rel) in &files {
+        let bytes = match std::fs::read(input) {
+            Ok(b) => b,
+            Err(e) => {
+                summary.failed += 1;
+                log(format!("failed {}: {e}", input.display()));
+                continue;
+            }
+        };
+        let detection = sd_encoding::detect(&bytes);
+        let source = match &opts.from {
+            Some(from) => sd_engine::canonical_encoding(from),
+            None => detection.encoding.clone(),
+        };
+        if !detection.mojibake
+            && sd_engine::already_target_encoding(&source, &target)
+            && sd_engine::bom_state_matches(&bytes, &target, opts.bom)
+        {
+            summary.skipped += 1;
+            log(format!("skipped {}: already {}", input.display(), target));
+            continue;
+        }
+        if opts.from.is_none() && !opts.force && detection.confidence < opts.threshold {
+            summary.low_confidence += 1;
+            log(format!(
+                "low-confidence {}: {} ({}% < {}% threshold), skipped (use --force or --from)",
+                input.display(),
+                detection.encoding,
+                detection.confidence,
+                opts.threshold
+            ));
+            continue;
+        }
+        let options = sd_encoding::ConvertOptions {
+            bom: opts.bom,
+            line_endings: opts.line_endings,
+            unmappable: sd_encoding::UnmappablePolicy::ReplaceQuestion,
+        };
+        let converted = if detection.mojibake && opts.from.is_none() {
+            sd_encoding::decode(&bytes, &detection.encoding).and_then(|(text, _)| {
+                match sd_encoding::fix_mojibake(&text) {
+                    Some(fixed) => sd_encoding::encode(&fixed, &target, &options)
+                        .map(|e| (e.bytes, e.loss_count)),
+                    None => sd_encoding::convert_bytes(&bytes, Some(&source), &target, &options)
+                        .map(|c| (c.bytes, c.loss_count)),
+                }
+            })
+        } else {
+            sd_encoding::convert_bytes(&bytes, Some(&source), &target, &options)
+                .map(|c| (c.bytes, c.loss_count))
+        };
+        let (out_bytes, loss_count) = match converted {
+            Ok(v) => v,
+            Err(e) => {
+                summary.failed += 1;
+                log(format!(
+                    "failed {}: {} -> {}: {e}",
+                    input.display(),
+                    source,
+                    target
+                ));
+                continue;
+            }
+        };
+        let dest = encoding_destination(input, rel, opts);
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    summary.failed += 1;
+                    log(format!("failed {}: {e}", dest.display()));
+                    continue;
+                }
+            }
+        }
+        if dest == *input && opts.backup {
+            let mut bak = input.as_os_str().to_owned();
+            bak.push(".bak");
+            if let Err(e) = std::fs::write(PathBuf::from(&bak), &bytes) {
+                summary.failed += 1;
+                log(format!(
+                    "failed {}: could not write backup {}: {e}",
+                    input.display(),
+                    PathBuf::from(&bak).display()
+                ));
+                continue;
+            }
+        }
+        match sd_engine::write_atomic(&dest, &out_bytes) {
+            Ok(()) => {
+                summary.converted += 1;
+                log(format!(
+                    "converted {}: {} ({}%) -> {}{} => {}",
+                    input.display(),
+                    source,
+                    detection.confidence,
+                    target,
+                    if loss_count > 0 {
+                        format!(" ({loss_count} character(s) not representable)")
+                    } else {
+                        String::new()
+                    },
+                    dest.display()
+                ));
+            }
+            Err(e) => {
+                summary.failed += 1;
+                log(format!("failed {}: {e}", dest.display()));
+            }
+        }
+    }
+    summary
+}
+
+fn encoding_inputs(args: &CliArgs) -> Vec<PathBuf> {
+    let mut inputs = args.encoding_files.clone();
+    inputs.extend(args.videos.iter().cloned());
+    inputs
+}
+
+fn run_detect_encoding(args: &CliArgs, _config: &AppConfig) -> i32 {
+    let inputs = encoding_inputs(args);
+    if inputs.is_empty() {
+        eprintln!("--detect-encoding needs at least one file");
+        return 2;
+    }
+    let (files, errors) = collect_encoding_files(&inputs, args.recursive == Some(true));
+    let mut failures = 0;
+    for error in &errors {
+        failures += 1;
+        eprintln!("{error}");
+    }
+    for (input, _) in &files {
+        match std::fs::read(input) {
+            Ok(bytes) => {
+                let d = sd_encoding::detect(&bytes);
+                let alternatives = if d.alternatives.is_empty() {
+                    "none".to_string()
+                } else {
+                    d.alternatives
+                        .iter()
+                        .map(|(name, conf)| format!("{name} ({conf}%)"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!(
+                    "{}: {} ({}% confidence) alternatives: {} reason: {}{}",
+                    input.display(),
+                    d.encoding,
+                    d.confidence,
+                    alternatives,
+                    d.reason,
+                    if d.mojibake { " [mojibake]" } else { "" }
+                );
+            }
+            Err(e) => {
+                failures += 1;
+                eprintln!("{}: {e}", input.display());
+            }
+        }
+    }
+    if failures > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn run_encoding_convert(args: &CliArgs, config: &AppConfig) -> i32 {
+    let inputs = encoding_inputs(args);
+    if inputs.is_empty() {
+        eprintln!("--encoding-convert needs at least one file or folder");
+        return 2;
+    }
+    let to_raw = args
+        .encoding_to
+        .clone()
+        .or_else(|| args.to_lang.clone())
+        .unwrap_or_else(|| "utf-8".to_string());
+    let Some(to_info) = sd_encoding::encoding_by_name(&to_raw) else {
+        eprintln!("Unknown target encoding '{to_raw}'");
+        return 2;
+    };
+    let from_raw = args
+        .encoding_from
+        .clone()
+        .or_else(|| args.from_lang.clone());
+    let from = match from_raw.as_deref() {
+        None | Some("auto") => None,
+        Some(name) => match sd_encoding::encoding_by_name(name) {
+            Some(info) => Some(info.name),
+            None => {
+                eprintln!("Unknown source encoding '{name}' (or use --from auto)");
+                return 2;
+            }
+        },
+    };
+    let opts = EncodingConvertOptions {
+        from,
+        to: to_info.name,
+        bom: args.encoding_bom.unwrap_or(config.encoding_bom),
+        line_endings: line_endings_option(args),
+        out_dir: args
+            .encoding_out_dir
+            .clone()
+            .or_else(|| args.out_path.clone()),
+        suffix: args.encoding_suffix.clone(),
+        in_place: args.encoding_in_place,
+        backup: args.encoding_backup.unwrap_or(config.encoding_backup),
+        recursive: args.recursive == Some(true),
+        force: args.encoding_force,
+        threshold: args
+            .encoding_threshold
+            .unwrap_or(config.encoding_low_confidence_threshold),
+        output_mode: config.encoding_output_mode.clone(),
+    };
+    let quiet = args.quiet;
+    let summary = convert_encoding_batch(&inputs, &opts, &mut |line| {
+        if !quiet {
+            println!("{line}");
+        }
+    });
+    println!(
+        "Summary: {} converted, {} skipped, {} failed, {} low-confidence",
+        summary.converted, summary.skipped, summary.failed, summary.low_confidence
+    );
+    if summary.failed > 0 {
+        1
+    } else {
+        0
     }
 }
 
@@ -1408,6 +2007,231 @@ mod tests {
         assert_eq!(parse_time_ms("1:02:03,500"), Some(3_723_500));
         assert_eq!(parse_time_ms("90.5"), Some(90_500));
         assert!(parse_args(&["--join".into(), "only.srt".into()]).is_err());
+    }
+
+    #[test]
+    fn encoding_flags_parse() {
+        let a = parse(&["--detect-encoding", "a.srt", "b.txt"]);
+        assert_eq!(a.mode, Mode::DetectEncoding);
+        assert_eq!(
+            a.encoding_files,
+            vec![PathBuf::from("a.srt"), PathBuf::from("b.txt")]
+        );
+        assert!(wants_cli(&a));
+
+        let a = parse(&[
+            "--encoding-convert",
+            "subs",
+            "--recursive",
+            "--from",
+            "auto",
+            "--to",
+            "utf-8",
+            "--bom",
+            "--line-endings",
+            "crlf",
+            "--out-dir",
+            "out",
+            "--no-backup",
+            "--force",
+            "--threshold",
+            "75",
+        ]);
+        assert_eq!(a.mode, Mode::EncodingConvert);
+        assert_eq!(a.encoding_files, vec![PathBuf::from("subs")]);
+        assert_eq!(a.recursive, Some(true));
+        assert_eq!(a.from_lang.as_deref(), Some("auto"));
+        assert_eq!(a.to_lang.as_deref(), Some("utf-8"));
+        assert_eq!(a.encoding_bom, Some(true));
+        assert_eq!(a.encoding_line_endings.as_deref(), Some("crlf"));
+        assert_eq!(a.encoding_out_dir, Some(PathBuf::from("out")));
+        assert_eq!(a.encoding_backup, Some(false));
+        assert!(a.encoding_force);
+        assert_eq!(a.encoding_threshold, Some(75));
+
+        // Equals forms + suffix/in-place/backup variants.
+        let a = parse(&[
+            "--encoding-convert=movie.fa.srt",
+            "--from=windows-1256",
+            "--suffix=.utf8",
+            "--in-place",
+            "--backup",
+            "--no-bom",
+            "--line-endings=lf",
+            "--threshold=0",
+        ]);
+        assert_eq!(a.encoding_files, vec![PathBuf::from("movie.fa.srt")]);
+        assert_eq!(a.from_lang.as_deref(), Some("windows-1256"));
+        assert_eq!(a.encoding_suffix.as_deref(), Some(".utf8"));
+        assert!(a.encoding_in_place);
+        assert_eq!(a.encoding_backup, Some(true));
+        assert_eq!(a.encoding_bom, Some(false));
+        assert_eq!(a.encoding_line_endings.as_deref(), Some("lf"));
+        assert_eq!(a.encoding_threshold, Some(0));
+
+        // --convert gains --to-encoding.
+        let a = parse(&[
+            "--convert",
+            "Movie.srt",
+            "--to-encoding",
+            "windows-1256",
+            "--out",
+            "Movie.fa.srt",
+        ]);
+        assert_eq!(a.mode, Mode::Convert);
+        assert_eq!(a.encoding_to.as_deref(), Some("windows-1256"));
+
+        assert!(parse_args(&["--threshold".into(), "101".into()]).is_err());
+        assert!(parse_args(&["--threshold".into(), "x".into()]).is_err());
+        assert!(parse_args(&["--line-endings".into(), "cr".into()]).is_err());
+    }
+
+    fn encoding_test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sd-cli-encoding-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn persian_1256_bytes() -> (String, Vec<u8>) {
+        let persian = "سلام دنيا ا\u{064a}ن \u{064a}\u{0643} زيرنويس فارسي است و خيلي هم خوب است";
+        let encoded = sd_encoding::encode(
+            &persian,
+            "windows-1256",
+            &sd_encoding::ConvertOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(encoded.loss_count, 0, "{:?}", encoded.loss_examples);
+        (persian.to_string(), encoded.bytes)
+    }
+
+    fn batch_opts() -> EncodingConvertOptions {
+        EncodingConvertOptions {
+            from: None,
+            to: "utf-8".into(),
+            bom: false,
+            line_endings: sd_encoding::LineEndings::Keep,
+            out_dir: None,
+            suffix: None,
+            in_place: false,
+            backup: true,
+            recursive: false,
+            force: false,
+            threshold: 60,
+            output_mode: "in_place_backup".into(),
+        }
+    }
+
+    #[test]
+    fn encoding_batch_in_place_backup_suffix_and_skip() {
+        let dir = encoding_test_dir("inplace");
+        let (persian, legacy) = persian_1256_bytes();
+        let file = dir.join("Movie.fa.srt");
+        std::fs::write(&file, &legacy).unwrap();
+        let utf8_file = dir.join("Movie.en.srt");
+        std::fs::write(&utf8_file, "already utf-8 سلام\n").unwrap();
+
+        // Default output mode: in place, with .bak of the original.
+        let mut lines = Vec::new();
+        let summary = convert_encoding_batch(
+            &[file.clone(), utf8_file.clone()],
+            &batch_opts(),
+            &mut |l| lines.push(l),
+        );
+        assert_eq!(
+            summary,
+            EncodingSummary {
+                converted: 1,
+                skipped: 1,
+                failed: 0,
+                low_confidence: 0
+            },
+            "{lines:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), persian);
+        assert_eq!(std::fs::read(dir.join("Movie.fa.srt.bak")).unwrap(), legacy);
+        assert!(
+            lines.iter().any(|l| l.contains("windows-1256")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("already utf-8")),
+            "{lines:?}"
+        );
+
+        // Suffix mode leaves the original alone, no backup needed.
+        std::fs::write(&file, &legacy).unwrap();
+        let mut opts = batch_opts();
+        opts.suffix = Some(".utf8".into());
+        let summary = convert_encoding_batch(&[file.clone()], &opts, &mut |_| {});
+        assert_eq!(summary.converted, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), legacy);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Movie.fa.utf8.srt")).unwrap(),
+            persian
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoding_batch_recursive_out_dir_and_low_confidence() {
+        let dir = encoding_test_dir("recursive");
+        let nested = dir.join("season1");
+        std::fs::create_dir_all(&nested).unwrap();
+        let (persian, legacy) = persian_1256_bytes();
+        std::fs::write(dir.join("a.srt"), &legacy).unwrap();
+        std::fs::write(nested.join("b.srt"), &legacy).unwrap();
+        std::fs::write(nested.join("notes.bin"), &legacy).unwrap();
+        std::fs::write(dir.join("page.html"), &legacy).unwrap();
+
+        // Non-recursive: only top-level walkable files.
+        let (files, errors) = collect_encoding_files(&[dir.clone()], false);
+        assert!(errors.is_empty());
+        assert_eq!(files.len(), 2, "{files:?}");
+        // Recursive: nested .srt in, .bin out.
+        let (files, _) = collect_encoding_files(&[dir.clone()], true);
+        assert_eq!(files.len(), 3, "{files:?}");
+        // Explicit files are taken whatever the extension.
+        let (files, _) = collect_encoding_files(&[nested.join("notes.bin")], false);
+        assert_eq!(files.len(), 1);
+        // Missing input is an error, not a panic.
+        let (files, errors) = collect_encoding_files(&[dir.join("nope.srt")], false);
+        assert!(files.is_empty() && errors.len() == 1);
+
+        // Recursive convert into an out-dir preserves structure and
+        // leaves originals untouched.
+        let out_dir = dir.join("converted");
+        let mut opts = batch_opts();
+        opts.recursive = true;
+        opts.out_dir = Some(out_dir.clone());
+        let summary = convert_encoding_batch(&[dir.clone()], &opts, &mut |_| {});
+        // a.srt, page.html, season1/b.srt (converted/ itself is
+        // created during the run, after collection).
+        assert_eq!(summary.converted, 3, "{summary:?}");
+        assert_eq!(summary.failed, 0);
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("season1").join("b.srt")).unwrap(),
+            persian
+        );
+        assert_eq!(std::fs::read(dir.join("a.srt")).unwrap(), legacy);
+
+        // Threshold above any real detection: low-confidence skip,
+        // then --force converts anyway.
+        let file = dir.join("a.srt");
+        let mut opts = batch_opts();
+        opts.threshold = 100;
+        let summary = convert_encoding_batch(&[file.clone()], &opts, &mut |_| {});
+        assert_eq!(summary.low_confidence, 1);
+        assert_eq!(summary.converted, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), legacy);
+        opts.force = true;
+        opts.backup = false;
+        let summary = convert_encoding_batch(&[file.clone()], &opts, &mut |_| {});
+        assert_eq!(summary.converted, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), persian);
+        assert!(!dir.join("a.srt.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

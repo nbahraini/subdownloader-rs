@@ -692,6 +692,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chardetng"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3428,9 +3439,10 @@ dependencies = [
 
 [[package]]
 name = "sd-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sd-core",
+ "sd-encoding",
  "sd-engine",
  "sd-hash",
  "sd-providers",
@@ -3441,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "sd-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "directories",
  "serde",
@@ -3450,13 +3462,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-encoding"
+version = "0.3.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
+ "serde",
+]
+
+[[package]]
 name = "sd-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "flate2",
  "reqwest",
  "sd-core",
+ "sd-encoding",
  "sd-hash",
  "sd-provider-gestdown",
  "sd-provider-opensubtitles",
@@ -3471,12 +3493,13 @@ dependencies = [
 
 [[package]]
 name = "sd-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
  "rfd",
  "sd-core",
+ "sd-encoding",
  "sd-engine",
  "sd-providers",
  "sd-scan",
@@ -3487,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "sd-hash"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md-5",
  "sd-core",
@@ -3495,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "sd-provider-gestdown"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "sd-core",
@@ -3506,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "sd-provider-opensubtitles"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "sd-core",
@@ -3517,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "sd-provider-thesubdb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "sd-core",
@@ -3528,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "sd-providers"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sd-core",
  "serde",
@@ -3536,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "sd-release"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sd-core",
  "serde",
@@ -3544,14 +3567,14 @@ dependencies = [
 
 [[package]]
 name = "sd-scan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sd-core",
 ]
 
 [[package]]
 name = "sd-scraper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "regex",
  "reqwest",
@@ -3564,16 +3587,17 @@ dependencies = [
 
 [[package]]
 name = "sd-subtitle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "regex",
+ "sd-encoding",
  "serde",
 ]
 
 [[package]]
 name = "sd-translate"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "md-5",
  "reqwest",
@@ -3917,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "subdownloader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sd-cli",
  "sd-gui",

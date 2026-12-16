@@ -6,6 +6,7 @@ license.workspace = true
 description = "Subtitle parsing, writing, editing and validation (SRT, WebVTT, ASS/SSA, SBV, MicroDVD, TTML)"
 
 [dependencies]
+sd-encoding = { path = "../sd-encoding" }
 encoding_rs.workspace = true
 regex.workspace = true
 serde.workspace = true

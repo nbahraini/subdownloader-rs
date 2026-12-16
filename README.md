@@ -4,8 +4,9 @@ A modular Rust port of [SubDownloader](https://subdownloader.net/) for
 **Windows, Linux and macOS** — automatic subtitle download/upload for video
 files by fast file hashing, recursive folder search, 60+ languages, GUI +
 CLI in a single binary — plus a subtitle editor, free online
-translation/conversion, and the full Time Adjuster toolset (sync,
-join/split, repair).
+translation/conversion, the full Time Adjuster toolset (sync,
+join/split, repair), and a CP-Converter-style encoding converter with
+automatic detection (default target UTF-8).
 
 The original (Python/Qt, GPL-3.0) talked to OpenSubtitles over XML-RPC,
 which was shut down on 2023-12-31. This port keeps the original's workflow
@@ -99,11 +100,11 @@ of returning fake results.
 ## Settings menu
 
 Top menu bar: **File / Tools / Settings / Help**, with pages Main,
-Settings, Translate/Convert and Subtitle Editor. All custom-site
+Settings, Translate/Convert, Subtitle Editor and Encoding Converter. All custom-site
 management lives in **Settings → Sites** (the old Sites tab is gone);
 Settings also holds General (languages, rename/overwrite, UI language
 English/فارسی, stamp line, short-line threshold), Providers,
-Translation, and About/limits (including a manual **Check for updates**
+Translation, Encoding, and About/limits (including a manual **Check for updates**
 against GitHub releases — report only, never auto-downloads).
 
 ## Translate & convert subtitles (free online tools)
@@ -165,6 +166,42 @@ mapped to this app (we exceed it on Unicode — the original had none):
 | Change program language | Settings → General: English / فارسی UI (menus, tabs, key buttons, settings headings; missing strings fall back to English) |
 | Unicode | ✓ full Unicode everywhere (original: none) |
 
+## Encoding converter (CP-Converter parity + auto-detection)
+
+**Tools → Encoding Converter** converts HTML/text/subtitle files between
+encodings, many files with one click — everything
+[CP-Converter](https://sourceforge.net/projects/cp-converter/) does,
+plus the automatic detection it never had. **Default target: UTF-8.**
+
+| CP-Converter ability | Here |
+|---|---|
+| Convert HTML/Text between encodings (ANSI ↔ UTF-8/Unicode…) | ✓ any → any across the WHATWG set + UTF-16/32 + ASCII, HTML `<meta charset>` and XML declaration rewritten to the target |
+| Source + destination codepage pickers, sorted by codepage number | ✓ searchable pickers sorted by codepage (windows-1256 (1256), utf-8 (65001)…), aliases accepted (`cp1256`, `unicode` = UTF-16LE) |
+| Multiple files with 1 click | ✓ Add Files/Folder (recursive toggle, subtitle+txt+html+xml filter), drag & drop, **Convert All** |
+| BOM support | ✓ BOM sniffing on detect; add/remove BOM toggle for Unicode targets |
+| Destination directory/name choice, originals untouched | ✓ in-place with `.bak` backup (default) / same folder + suffix (`.utf8`) / output folder; **Undo last batch** restores backups |
+| *(not in CP-Converter)* **Automatic detection** | ✓ BOM → strict UTF-8 → Mozilla chardetng + script scoring (Persian windows-1256 vs ISO-8859-6, Cyrillic, Greek, Turkish, Hebrew, CJK, Thai…), with **confidence %**, ranked alternatives and reason per file; source override dropdown + decoded preview before converting |
+| *(not in CP-Converter)* Mojibake repair | ✓ double-encoded UTF-8 (e.g. Persian saved through ANSI) is detected and fixed |
+| *(not in CP-Converter)* Safety | Low-confidence files (< 60% by default, Settings → Encoding) are **not** converted blindly: flagged for confirmation in the GUI, skipped with a report in the CLI (`--force` overrides). Unmappable characters follow a policy (replace `?` / HTML entity / skip) with a loss count |
+
+Integration: downloaded subtitles are auto-detected and converted to the
+default target (**UTF-8**) when Settings → Encoding → *Auto-convert
+downloaded subtitles* is on (low-confidence downloads keep their original
+bytes and warn — never garbled). The editor and translator detect the
+encoding on open and show it; editor Save writes the chosen encoding
+(default UTF-8). Detection is heuristic for short/ambiguous files — that
+is why confidence and the override are always visible.
+
+```sh
+subdownloader --detect-encoding Movie.fa.srt
+# Movie.fa.srt: windows-1256 (68% confidence) alternatives: ... reason: ...
+subdownloader --encoding-convert ~/Subs --recursive          # -> UTF-8, in place + .bak
+subdownloader --encoding-convert a.srt b.html --to utf-16le --bom --out-dir converted
+subdownloader --encoding-convert old.srt --from windows-1256 --suffix .utf8
+subdownloader --convert Movie.srt --to-format vtt --to-encoding utf-8
+```
+
+
 ## Quick start
 
 1. Run `subdownloader` — the GUI opens. Drag & drop video files or a
@@ -182,8 +219,8 @@ mapped to this app (we exceed it on Unicode — the original had none):
    **never saved to disk**.
 
 Downloaded subtitles are saved next to the video as `Movie.2024.en.srt`
-(players auto-load that name), converted to UTF-8 by default, and written
-atomically (temp file + rename).
+(players auto-load that name), auto-detected and converted to UTF-8 by
+default (Settings → Encoding), and written atomically (temp file + rename).
 
 ## CLI
 
@@ -228,7 +265,8 @@ A Cargo workspace; every crate is independently testable and has one job:
 | `sd-provider-gestdown` | Gestdown/Addic7ed TV provider | sd-core, sd-providers, reqwest |
 | `sd-release` | Release-name tag parsing + match scoring with explanations | sd-core |
 | `sd-scraper` | Generic data-driven site scraper (selectors/regex/zero-config), rate-limited, public pages only | sd-core, sd-providers, scraper, regex |
-| `sd-subtitle` | Subtitle cue model: parse/write 11 formats, conversion, shift/scale/fps, sync (one/two/piecewise), join/split, FTP-damage repair, short-line scan/fix, sort, stamp, validation, editor model with undo/redo | encoding_rs, regex |
+| `sd-encoding` | Encoding detection (BOM/UTF-8/chardetng/script scoring, confidence + alternatives), mojibake repair, any→any conversion, codepage list | encoding_rs, chardetng |
+| `sd-subtitle` | Subtitle cue model: parse/write 11 formats, conversion, shift/scale/fps, sync (one/two/piecewise), join/split, FTP-damage repair, short-line scan/fix, sort, stamp, validation, editor model with undo/redo | sd-encoding, encoding_rs, regex |
 | `sd-translate` | Free online translation: MyMemory + LibreTranslate providers, tag masking, chunking, disk cache, glossary, cancel/partial results | sd-core, sd-subtitle, reqwest |
 | `sd-engine` | Orchestration: scan → hash → search all providers → merge/dedupe/score → download best/selected → zip/gz extraction → UTF-8 conversion → atomic write; progress events | all of the above |
 | `sd-cli` | Original-compatible CLI | sd-engine … |
@@ -269,7 +307,7 @@ Stored per-OS via the `directories` crate
 (`~/.config/subdownloader-rs/config.json` on Linux,
 `%APPDATA%\SubDownloader-RS\config.json` on Windows,
 `~/Library/Application Support/SubDownloader-RS/config.json` on macOS).
-Scraper site definitions live there too (schema v3; v0.1 schema-2 configs migrate automatically, preserving your sites and settings). The API key lives there (file chmod 600 on Unix) unless
+Scraper site definitions live there too (schema v4; older configs migrate automatically, preserving your sites and settings). The API key lives there (file chmod 600 on Unix) unless
 `OPENSUBTITLES_API_KEY` is set, which wins. Secrets are never logged;
 the OpenSubtitles password is session-only.
 

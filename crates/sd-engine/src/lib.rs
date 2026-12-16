@@ -1,6 +1,7 @@
 //! Batch orchestration: scan -> hash -> search every enabled provider ->
 //! merge/dedupe/score -> download best-per-language (or a chosen one) ->
-//! extract archives -> optional UTF-8 conversion -> atomic write with the
+//! extract archives -> optional encoding conversion (sd-encoding) ->
+//! atomic write with the
 //! configured rename/overwrite policy.
 //!
 //! Progress is reported through a callback so the GUI can run everything
@@ -279,13 +280,174 @@ fn extract_zip(bytes: &[u8], prefer_language: &str) -> SdResult<(Vec<u8>, Option
     Ok((out, base))
 }
 
-/// Convert subtitle bytes to UTF-8 when they are not already: BOM sniffing
-/// plus encoding_rs detection for common legacy encodings (Windows-1256 for
-/// Persian/Arabic, Windows-1252, etc.). Already-UTF-8 passes through.
+/// Canonical encoding name for comparisons: `sd-encoding`'s name for
+/// the encoding when it knows it, else the lowercased input.
+pub fn canonical_encoding(name: &str) -> String {
+    sd_encoding::encoding_by_name(name)
+        .map(|info| info.name)
+        .unwrap_or_else(|| name.trim().to_ascii_lowercase())
+}
+
+/// True when `detected` needs no conversion to reach `target`:
+/// same encoding, or plain ASCII headed for UTF-8 (ASCII is a
+/// subset). BOM state is checked separately by the caller.
+pub fn already_target_encoding(detected: &str, target: &str) -> bool {
+    let detected = canonical_encoding(detected);
+    let target = canonical_encoding(target);
+    detected == target || (matches!(detected.as_str(), "ascii" | "us-ascii") && target == "utf-8")
+}
+
+/// Whether `bytes` already carry the BOM `target`/`want_bom` asks for
+/// (only UTF-8/16/32 have BOMs worth checking here).
+pub fn bom_state_matches(bytes: &[u8], target: &str, want_bom: bool) -> bool {
+    let has_bom = match canonical_encoding(target).as_str() {
+        "utf-8" => bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "utf-16le" => bytes.starts_with(&[0xFF, 0xFE]),
+        "utf-16be" => bytes.starts_with(&[0xFE, 0xFF]),
+        "utf-32le" => bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]),
+        "utf-32be" => bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]),
+        _ => return true,
+    };
+    has_bom == want_bom
+}
+
+/// Convert downloaded subtitle bytes to the configured target
+/// encoding when auto-conversion is on (`encoding_auto_convert_downloads`,
+/// or the legacy `convert_to_utf8` flag). Detection is via
+/// `sd-encoding`; a detection below
+/// `encoding_low_confidence_threshold` keeps the original bytes
+/// untouched (never garble a subtitle on a guess) and warns through
+/// `progress`. Already-target bytes pass through. Mojibake is fixed
+/// on the way. Returns the bytes to write.
+pub fn maybe_convert_downloaded(
+    bytes: Vec<u8>,
+    config: &AppConfig,
+    video_name: &str,
+    progress: Progress,
+) -> Vec<u8> {
+    if !config.encoding_auto_convert_downloads && !config.convert_to_utf8 {
+        return bytes;
+    }
+    let target = canonical_encoding(&config.encoding_target);
+    if sd_encoding::encoding_by_name(&target).is_none() {
+        progress(ProgressEvent::ProviderError {
+            video: video_name.to_string(),
+            provider: "encoding".into(),
+            error: format!(
+                "unknown target encoding '{}', keeping original encoding",
+                config.encoding_target
+            ),
+        });
+        return bytes;
+    }
+    let detection = sd_encoding::detect(&bytes);
+    if !detection.mojibake
+        && already_target_encoding(&detection.encoding, &target)
+        && bom_state_matches(&bytes, &target, config.encoding_bom)
+    {
+        return bytes;
+    }
+    if detection.confidence < config.encoding_low_confidence_threshold {
+        progress(ProgressEvent::ProviderError {
+            video: video_name.to_string(),
+            provider: "encoding".into(),
+            error: format!(
+                "encoding {} ({}%) below {}% confidence threshold, keeping original encoding",
+                detection.encoding, detection.confidence, config.encoding_low_confidence_threshold
+            ),
+        });
+        return bytes;
+    }
+    let options = sd_encoding::ConvertOptions {
+        bom: config.encoding_bom,
+        line_endings: sd_encoding::LineEndings::Keep,
+        unmappable: sd_encoding::UnmappablePolicy::ReplaceQuestion,
+    };
+    let converted = convert_detected(&bytes, &detection, &target, &options);
+    match converted {
+        Ok((out, loss_count)) => {
+            let mut message = format!(
+                "encoding {} ({}%) -> {}",
+                detection.encoding, detection.confidence, target
+            );
+            if detection.mojibake {
+                message.push_str(" (mojibake fixed)");
+            }
+            if loss_count > 0 {
+                message.push_str(&format!(" ({loss_count} character(s) not representable)"));
+            }
+            progress(ProgressEvent::ProviderError {
+                video: video_name.to_string(),
+                provider: "encoding".into(),
+                error: message,
+            });
+            out
+        }
+        Err(e) => {
+            progress(ProgressEvent::ProviderError {
+                video: video_name.to_string(),
+                provider: "encoding".into(),
+                error: format!(
+                    "encoding {} -> {} failed ({e}), keeping original encoding",
+                    detection.encoding, target
+                ),
+            });
+            bytes
+        }
+    }
+}
+
+/// Convert `bytes` (already detected as `detection`) to `target`,
+/// fixing mojibake when flagged. Returns (bytes, unmappable count).
+fn convert_detected(
+    bytes: &[u8],
+    detection: &sd_encoding::Detection,
+    target: &str,
+    options: &sd_encoding::ConvertOptions,
+) -> Result<(Vec<u8>, usize), String> {
+    if detection.mojibake {
+        let (text, _) = sd_encoding::decode(bytes, &detection.encoding)?;
+        if let Some(fixed) = sd_encoding::fix_mojibake(&text) {
+            let encoded = sd_encoding::encode(&fixed, target, options)?;
+            return Ok((encoded.bytes, encoded.loss_count));
+        }
+    }
+    let conversion = sd_encoding::convert_bytes(bytes, Some(&detection.encoding), target, options)?;
+    Ok((conversion.bytes, conversion.loss_count))
+}
+
+/// Convert subtitle bytes to UTF-8 when they are not already.
+/// ASCII/UTF-8 passes through (a UTF-8 BOM is stripped); anything
+/// else is detected and converted via `sd-encoding`, with mojibake
+/// fixed. This is the explicit legacy helper, so it converts even
+/// on a low-confidence detection (the old heuristic behaviour);
+/// the guarded path for downloads is [`maybe_convert_downloaded`].
 pub fn convert_to_utf8(bytes: &[u8]) -> Vec<u8> {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return rest.to_vec();
     }
+    if std::str::from_utf8(bytes).is_ok() {
+        // Still fix mojibake (valid UTF-8, wrong text).
+        let detection = sd_encoding::detect(bytes);
+        if detection.mojibake {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                if let Some(fixed) = sd_encoding::fix_mojibake(text) {
+                    return fixed.into_bytes();
+                }
+            }
+        }
+        return bytes.to_vec();
+    }
+    let detection = sd_encoding::detect(bytes);
+    let options = sd_encoding::ConvertOptions::default();
+    match convert_detected(bytes, &detection, "utf-8", &options) {
+        Ok((out, _)) => out,
+        Err(_) => convert_to_utf8_fallback(bytes),
+    }
+}
+
+/// Pre-`sd-encoding` heuristic, kept only if conversion errors out.
+fn convert_to_utf8_fallback(bytes: &[u8]) -> Vec<u8> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let units: Vec<u16> = rest
             .chunks_exact(2)
@@ -293,11 +455,6 @@ pub fn convert_to_utf8(bytes: &[u8]) -> Vec<u8> {
             .collect();
         return String::from_utf16_lossy(&units).into_bytes();
     }
-    if std::str::from_utf8(bytes).is_ok() {
-        return bytes.to_vec();
-    }
-    // Legacy single-byte encodings: try Windows-1256 first when the bytes
-    // look Arabic-script heavy, else Windows-1252. Heuristic, documented.
     let arabicish = bytes
         .iter()
         .filter(|&&b| (0xC0..=0xFF).contains(&b))
@@ -371,10 +528,8 @@ pub fn download_candidate(
         provider: provider.name().to_string(),
     });
     let downloaded = provider.download(candidate)?;
-    let (mut bytes, name) = extract_subtitle(&downloaded, &candidate.language)?;
-    if config.convert_to_utf8 {
-        bytes = convert_to_utf8(&bytes);
-    }
+    let (bytes, name) = extract_subtitle(&downloaded, &candidate.language)?;
+    let bytes = maybe_convert_downloaded(bytes, config, &video.file_name(), progress);
     let dest = subtitle_destination(
         &video.path,
         candidate,
@@ -1099,6 +1254,79 @@ mod tests {
         // Windows-1252 smart quote 0x93 -> U+201C in UTF-8.
         let converted = convert_to_utf8(&[0x93, b'h', b'i', 0x94]);
         assert_eq!(String::from_utf8(converted).unwrap(), "\u{201c}hi\u{201d}");
+    }
+
+    #[test]
+    fn maybe_convert_downloaded_respects_config() {
+        use std::sync::Mutex;
+        let persian = "سلام دنيا ا\u{064a}ن \u{064a}\u{0643} زيرنويس فارسي است و خيلي هم خوب است";
+        let (legacy, _, had_errors) = encoding_rs::WINDOWS_1256.encode(persian);
+        assert!(!had_errors);
+        let legacy = legacy.into_owned();
+
+        let run = |bytes: Vec<u8>, config: &AppConfig| {
+            let events = Mutex::new(Vec::new());
+            let progress = |e: ProgressEvent| events.lock().unwrap().push(e.describe());
+            let out = maybe_convert_downloaded(bytes, config, "Movie.mkv", &progress);
+            (out, events.into_inner().unwrap())
+        };
+
+        // Default config: windows-1256 -> utf-8, with a progress line.
+        let config = AppConfig::default();
+        let (out, events) = run(legacy.clone(), &config);
+        assert_eq!(String::from_utf8(out).unwrap(), persian);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("encoding windows-1256") && e.contains("-> utf-8")),
+            "{events:?}"
+        );
+
+        // Already UTF-8: untouched, no event.
+        let (out, events) = run(persian.as_bytes().to_vec(), &config);
+        assert_eq!(out, persian.as_bytes());
+        assert!(events.is_empty(), "{events:?}");
+
+        // Auto-convert off (both flags): untouched.
+        let mut off = AppConfig::default();
+        off.encoding_auto_convert_downloads = false;
+        off.convert_to_utf8 = false;
+        let (out, events) = run(legacy.clone(), &off);
+        assert_eq!(out, legacy);
+        assert!(events.is_empty(), "{events:?}");
+
+        // Legacy flag alone still enables conversion.
+        let mut legacy_only = AppConfig::default();
+        legacy_only.encoding_auto_convert_downloads = false;
+        legacy_only.convert_to_utf8 = true;
+        let (out, _) = run(legacy.clone(), &legacy_only);
+        assert_eq!(String::from_utf8(out).unwrap(), persian);
+
+        // Low confidence (threshold above any real detection):
+        // original bytes kept, warning event, never garbled.
+        let mut strict = AppConfig::default();
+        strict.encoding_low_confidence_threshold = 100;
+        let (out, events) = run(legacy.clone(), &strict);
+        assert_eq!(out, legacy);
+        assert!(
+            events.iter().any(|e| e.contains("keeping original")),
+            "{events:?}"
+        );
+
+        // Non-UTF-8 target + BOM setting are honoured.
+        let mut to_1256 = AppConfig::default();
+        to_1256.encoding_target = "windows-1256".into();
+        let (out, events) = run(persian.as_bytes().to_vec(), &to_1256);
+        assert_eq!(out, legacy);
+        assert!(
+            events.iter().any(|e| e.contains("-> windows-1256")),
+            "{events:?}"
+        );
+        let mut bom = AppConfig::default();
+        bom.encoding_bom = true;
+        let (out, _) = run(legacy.clone(), &bom);
+        assert!(out.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(String::from_utf8(out[3..].to_vec()).unwrap(), persian);
     }
 
     #[test]

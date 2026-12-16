@@ -15,6 +15,7 @@ sd-provider-thesubdb = { path = "../sd-provider-thesubdb" }
 sd-provider-gestdown = { path = "../sd-provider-gestdown" }
 sd-release = { path = "../sd-release" }
 sd-scraper = { path = "../sd-scraper" }
+sd-encoding = { path = "../sd-encoding" }
 serde.workspace = true
 reqwest.workspace = true
 zip.workspace = true

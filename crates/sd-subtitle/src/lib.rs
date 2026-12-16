@@ -353,17 +353,88 @@ impl Subtitle {
 
 // ------------------------------------------------------------------ decoding
 
+/// Encoding detection result (re-exported from `sd-encoding`).
+pub use sd_encoding::Detection;
+
+/// Detect the text encoding of raw subtitle bytes: encoding name,
+/// confidence (0-100), alternatives, a human-readable reason, and
+/// whether the text looks like mojibake (UTF-8 mis-decoded once and
+/// re-encoded). See `sd-encoding` for the detection rules.
+pub fn detect_encoding(bytes: &[u8]) -> sd_encoding::Detection {
+    sd_encoding::detect(bytes)
+}
+
 /// Decode subtitle bytes to text; never panics.
 ///
-/// Order: UTF-8 / UTF-16LE / UTF-16BE BOMs, then strict UTF-8, then a
-/// heuristic choice between windows-1256 (Arabic/Persian legacy subtitles)
-/// and windows-1252 (Western European). The heuristic favours 1256 when
-/// high bytes come in runs (Arabic-script words are mostly high bytes),
-/// when Persian-only bytes (پ چ گ ژ) appear, or when high bytes are a
-/// large share of the text; isolated accented letters between ASCII
-/// letters and smart quotes favour 1252. It is a heuristic: short or
-/// mixed files can be misjudged.
+/// Detection and decoding are delegated to `sd-encoding`
+/// ([`detect_encoding`] + `sd_encoding::decode`), which covers
+/// UTF-8/16/32 (with and without BOM), the windows-* / ISO-8859-*
+/// legacy codepages (windows-1256 for Persian/Arabic subtitles,
+/// windows-1252 for Western European, ...), and fixes mojibake
+/// (text that was UTF-8, got mis-decoded as a legacy codepage, and
+/// was re-saved as UTF-8). If `sd-encoding` cannot decode the bytes
+/// at all, a small built-in heuristic (BOM sniffing, strict UTF-8,
+/// UTF-16 NUL parity, windows-1256 vs windows-1252) is the fallback,
+/// so this function always returns something readable-ish.
 pub fn decode_bytes(bytes: &[u8]) -> String {
+    let detection = sd_encoding::detect(bytes);
+    // Guard against a known detection trap: a short Western-European
+    // file (isolated accented letters between ASCII, e.g. French
+    // windows-1252) can score as a Cyrillic/Greek codepage. Script
+    // codepages produce *runs* of high bytes (whole words), so when
+    // every high byte is isolated and confidence is not high,
+    // windows-1252 is the safer read.
+    let detected = detection.encoding.to_ascii_lowercase();
+    if detection.confidence <= 65
+        && !detected.starts_with("utf-")
+        && !matches!(
+            detected.as_str(),
+            "windows-1252" | "windows-1256" | "ascii" | "us-ascii"
+        )
+        && isolated_high_bytes(bytes)
+    {
+        return encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned();
+    }
+    match sd_encoding::decode(bytes, &detection.encoding) {
+        Ok((text, _had_errors)) => {
+            if detection.mojibake {
+                if let Some(fixed) = sd_encoding::fix_mojibake(&text) {
+                    return fixed;
+                }
+            }
+            text
+        }
+        Err(_) => decode_bytes_fallback(bytes),
+    }
+}
+
+/// True when the bytes contain high bytes but never two in a row
+/// and they are a small share of the text (Western-European accents
+/// in otherwise ASCII text, not a script codepage).
+fn isolated_high_bytes(bytes: &[u8]) -> bool {
+    let mut high = 0usize;
+    let mut prev_high = false;
+    for &b in bytes {
+        let is_high = b >= 0x80;
+        if is_high && prev_high {
+            return false;
+        }
+        if is_high {
+            high += 1;
+        }
+        prev_high = is_high;
+    }
+    high > 0 && high * 4 < bytes.len()
+}
+
+/// Alias for [`decode_bytes`], named for call sites that think in
+/// terms of subtitle files rather than raw byte decoding.
+pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
+    decode_bytes(bytes)
+}
+
+/// Pre-`sd-encoding` heuristic decoder, kept only as a fallback.
+fn decode_bytes_fallback(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
     }
@@ -2236,6 +2307,43 @@ mod tests {
         // Garbage never panics.
         let _ = decode_bytes(&[0x80, 0x81, 0xFF, 0x00, 0xFE]);
         assert_eq!(decode_bytes(&[]), "");
+    }
+
+    #[test]
+    fn detect_and_decode_via_sd_encoding() {
+        // Legacy Persian (windows-1256, Arabic-form ي/ك) is detected
+        // as such and opens readable.
+        let persian = "سلام دنيا ا\u{064a}ن \u{064a}\u{0643} زيرنويس فارسي است و خيلي هم خوب است";
+        let (bytes, _, had_errors) = encoding_rs::WINDOWS_1256.encode(persian);
+        assert!(!had_errors);
+        let detection = detect_encoding(&bytes);
+        assert_eq!(detection.encoding, "windows-1256", "{detection:?}");
+        assert!(detection.confidence >= 60, "{detection:?}");
+        assert_eq!(decode_subtitle_bytes(&bytes), persian);
+        assert_eq!(decode_bytes(&bytes), persian);
+
+        // A full windows-1256 SRT parses with readable cue text.
+        let srt = format!(
+            "1\n00:00:01,000 --> 00:00:03,000\n{persian}\n\n2\n00:00:04,000 --> 00:00:05,000\n{persian}\n"
+        );
+        let (srt_bytes, _, _) = encoding_rs::WINDOWS_1256.encode(&srt);
+        let sub = Subtitle::parse(&srt_bytes, Some(SubFormat::Srt)).unwrap();
+        assert_eq!(sub.cues.len(), 2);
+        assert_eq!(sub.cues[0].text, persian);
+
+        // Mojibake: UTF-8 Persian mis-decoded as windows-1252 and
+        // re-saved as UTF-8 comes back as the original text.
+        let original = "سلام دنیا این یک زیرنویس فارسی است";
+        let mojibake = encoding_rs::WINDOWS_1252
+            .decode(original.as_bytes())
+            .0
+            .into_owned();
+        assert_ne!(mojibake, original);
+        assert_eq!(decode_bytes(mojibake.as_bytes()), original);
+
+        // UTF-8 / ASCII detection is reported, not guessed legacy.
+        assert_eq!(detect_encoding("سلام".as_bytes()).encoding, "utf-8");
+        assert_eq!(decode_bytes(b"plain ascii"), "plain ascii");
     }
 
     #[test]

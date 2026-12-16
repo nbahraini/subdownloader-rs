@@ -789,6 +789,18 @@ fn default_ui_language() -> String {
 fn default_short_line_max_cps() -> f64 {
     20.0
 }
+fn default_encoding_target() -> String {
+    "utf-8".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_encoding_low_confidence_threshold() -> u8 {
+    60
+}
+fn default_encoding_output_mode() -> String {
+    "in_place_backup".to_string()
+}
 
 /// Persisted settings. The OpenSubtitles password is deliberately NOT here:
 /// it is session-only and never written to disk.
@@ -796,7 +808,7 @@ fn default_short_line_max_cps() -> f64 {
 #[serde(default)]
 pub struct AppConfig {
     /// Config schema version (2 = scraper sites added; 3 = translation
-    /// settings + SubSource built-in site).
+    /// settings + SubSource built-in site; 4 = encoding settings).
     #[serde(default)]
     pub schema_version: u32,
     pub languages: Vec<String>,
@@ -849,6 +861,28 @@ pub struct AppConfig {
     /// (characters per second).
     #[serde(default = "default_short_line_max_cps")]
     pub short_line_max_cps: f64,
+    // --- encoding (schema 4, v0.3) ---
+    /// Target encoding for auto-conversion / batch conversion,
+    /// e.g. `"utf-8"` or `"windows-1256"` (names as in `sd-encoding`).
+    #[serde(default = "default_encoding_target")]
+    pub encoding_target: String,
+    /// Write a BOM when the target encoding supports one.
+    #[serde(default)]
+    pub encoding_bom: bool,
+    /// Auto-convert downloaded subtitles to `encoding_target`.
+    /// On migration from schema < 4 this is initialised from the
+    /// legacy `convert_to_utf8` flag (see `normalize`).
+    #[serde(default = "default_true")]
+    pub encoding_auto_convert_downloads: bool,
+    /// Keep a `.bak` copy when converting a file in place.
+    #[serde(default = "default_true")]
+    pub encoding_backup: bool,
+    /// Detections below this confidence (0-100) are not auto-converted.
+    #[serde(default = "default_encoding_low_confidence_threshold")]
+    pub encoding_low_confidence_threshold: u8,
+    /// `"in_place_backup"` | `"suffix"` | `"output_folder"`.
+    #[serde(default = "default_encoding_output_mode")]
+    pub encoding_output_mode: String,
     /// Runtime-only restriction from CLI --site (never persisted).
     #[serde(skip)]
     pub site_filter: Vec<String>,
@@ -868,7 +902,7 @@ impl Default for AppConfig {
             convert_to_utf8: true,
             recursive: true,
             hearing_impaired: false,
-            schema_version: 3,
+            schema_version: 4,
             sites: builtin_sites(),
             sites_initialized: true,
             translation_provider: default_translation_provider(),
@@ -884,6 +918,12 @@ impl Default for AppConfig {
             stamp_position: default_stamp_position(),
             ui_language: default_ui_language(),
             short_line_max_cps: default_short_line_max_cps(),
+            encoding_target: default_encoding_target(),
+            encoding_bom: false,
+            encoding_auto_convert_downloads: true,
+            encoding_backup: true,
+            encoding_low_confidence_threshold: default_encoding_low_confidence_threshold(),
+            encoding_output_mode: default_encoding_output_mode(),
             site_filter: Vec::new(),
         }
     }
@@ -913,7 +953,10 @@ impl AppConfig {
     /// Schema 2 -> 3 migration appends the SubSource built-in exactly
     /// once (only when no site name already mentions SubSource) and
     /// preserves every existing user site and setting; translation
-    /// fields arrive via serde defaults on load.
+    /// fields arrive via serde defaults on load. Schema 3 -> 4 adds
+    /// the encoding settings (serde defaults), initialising
+    /// `encoding_auto_convert_downloads` from the legacy
+    /// `convert_to_utf8` flag so an old opt-out stays opted out.
     pub fn normalize(&mut self) {
         if !self.sites_initialized {
             if self.sites.is_empty() {
@@ -929,7 +972,21 @@ impl AppConfig {
             {
                 self.sites.push(subsource_site());
             }
-            self.schema_version = 3;
+        }
+        if self.schema_version < 4 {
+            self.encoding_auto_convert_downloads = self.convert_to_utf8;
+            self.schema_version = 4;
+        }
+        // Defensive cleanup of hand-edited encoding settings.
+        if self.encoding_target.trim().is_empty() {
+            self.encoding_target = default_encoding_target();
+        }
+        self.encoding_low_confidence_threshold = self.encoding_low_confidence_threshold.min(100);
+        if !matches!(
+            self.encoding_output_mode.as_str(),
+            "in_place_backup" | "suffix" | "output_folder"
+        ) {
+            self.encoding_output_mode = default_encoding_output_mode();
         }
     }
 
@@ -1075,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn schema2_config_migrates_to_3_preserving_user_data() {
+    fn schema2_config_migrates_to_4_preserving_user_data() {
         // A v0.1 (schema 2) config: changed language, one custom site,
         // no translation fields at all.
         let json = r#"{
@@ -1093,7 +1150,7 @@ mod tests {
         }"#;
         let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
         cfg.normalize();
-        assert_eq!(cfg.schema_version, 3);
+        assert_eq!(cfg.schema_version, 4);
         // User settings and custom site preserved untouched.
         assert_eq!(cfg.languages, vec!["fa"]);
         assert_eq!(cfg.enabled_providers, vec!["gestdown"]);
@@ -1130,13 +1187,73 @@ mod tests {
         assert_eq!(cfg.stamp_position, "beginning");
         assert_eq!(cfg.ui_language, "en");
         assert_eq!(cfg.short_line_max_cps, 20.0);
+        // Encoding defaults (schema 4); the schema-2 file had no
+        // convert_to_utf8, so it defaults true and auto-convert follows.
+        assert_eq!(cfg.encoding_target, "utf-8");
+        assert!(!cfg.encoding_bom);
+        assert!(cfg.encoding_auto_convert_downloads);
+        assert!(cfg.encoding_backup);
+        assert_eq!(cfg.encoding_low_confidence_threshold, 60);
+        assert_eq!(cfg.encoding_output_mode, "in_place_backup");
         // Migration is idempotent: a second normalize adds nothing, and
-        // deleting SubSource at schema 3 is respected.
+        // deleting SubSource at schema 4 is respected.
         cfg.normalize();
         assert_eq!(cfg.sites.len(), 2);
         cfg.sites.retain(|s| s.name != "SubSource");
         cfg.normalize();
         assert_eq!(cfg.sites.len(), 1);
+    }
+
+    #[test]
+    fn schema3_config_migrates_to_4_preserving_sites_and_settings() {
+        // A v0.2 (schema 3) config with the legacy UTF-8 conversion
+        // switched OFF and a customised site list.
+        let json = r#"{
+            "schema_version": 3,
+            "languages": ["fa", "en"],
+            "enabled_providers": ["gestdown"],
+            "convert_to_utf8": false,
+            "translation_provider": "libretranslate",
+            "ui_language": "fa",
+            "sites_initialized": true,
+            "sites": [{
+                "name": "My Custom Site",
+                "enabled": true,
+                "base_url": "https://example.com",
+                "search_url_template": "https://example.com/s?q={query}"
+            }]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.schema_version, 4);
+        // Everything the user had is preserved; no site is appended
+        // (SubSource seeding was a schema-3 step, already done).
+        assert_eq!(cfg.languages, vec!["fa", "en"]);
+        assert_eq!(cfg.translation_provider, "libretranslate");
+        assert_eq!(cfg.ui_language, "fa");
+        assert_eq!(cfg.sites.len(), 1);
+        assert_eq!(cfg.sites[0].name, "My Custom Site");
+        // Legacy opt-out carries over to the new auto-convert flag.
+        assert!(!cfg.convert_to_utf8);
+        assert!(!cfg.encoding_auto_convert_downloads);
+        // Remaining encoding fields take their defaults.
+        assert_eq!(cfg.encoding_target, "utf-8");
+        assert!(!cfg.encoding_bom);
+        assert!(cfg.encoding_backup);
+        assert_eq!(cfg.encoding_low_confidence_threshold, 60);
+        assert_eq!(cfg.encoding_output_mode, "in_place_backup");
+        // Idempotent, and a schema-4 opt-in is not overwritten by the
+        // legacy flag on later loads.
+        cfg.encoding_auto_convert_downloads = true;
+        cfg.normalize();
+        assert!(cfg.encoding_auto_convert_downloads);
+        assert_eq!(cfg.schema_version, 4);
+
+        // Legacy opt-in likewise carries over.
+        let json_on = json.replace("\"convert_to_utf8\": false", "\"convert_to_utf8\": true");
+        let mut cfg: AppConfig = serde_json::from_str(&json_on).unwrap();
+        cfg.normalize();
+        assert!(cfg.encoding_auto_convert_downloads);
     }
 
     #[test]
@@ -1146,7 +1263,7 @@ mod tests {
         assert!(!sub.enabled && !sub.verified && sub.builtin);
         assert_eq!(sub.base_url, "https://subsource.net");
         assert!(sub.notes.contains("UNVERIFIED"));
-        assert_eq!(AppConfig::default().schema_version, 3);
+        assert_eq!(AppConfig::default().schema_version, 4);
     }
 
     #[test]
@@ -1160,16 +1277,28 @@ mod tests {
         cfg.translation_provider = "libretranslate".into();
         cfg.glossary = vec![("hello".into(), "سلام".into())];
         cfg.auto_download_best = true;
+        cfg.encoding_target = "windows-1256".into();
+        cfg.encoding_bom = true;
+        cfg.encoding_auto_convert_downloads = false;
+        cfg.encoding_backup = false;
+        cfg.encoding_low_confidence_threshold = 75;
+        cfg.encoding_output_mode = "suffix".into();
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();
         assert_eq!(loaded.languages, vec!["fa"]);
-        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.schema_version, 4);
         assert_eq!(loaded.translation_provider, "libretranslate");
         assert_eq!(
             loaded.glossary,
             vec![("hello".to_string(), "سلام".to_string())]
         );
         assert!(loaded.auto_download_best);
+        assert_eq!(loaded.encoding_target, "windows-1256");
+        assert!(loaded.encoding_bom);
+        assert!(!loaded.encoding_auto_convert_downloads);
+        assert!(!loaded.encoding_backup);
+        assert_eq!(loaded.encoding_low_confidence_threshold, 75);
+        assert_eq!(loaded.encoding_output_mode, "suffix");
         assert_eq!(loaded.rename_policy, RenamePolicy::Online);
         assert_eq!(loaded.overwrite_policy, OverwritePolicy::Sol);
         #[cfg(unix)]

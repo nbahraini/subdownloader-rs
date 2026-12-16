@@ -1,0 +1,11 @@
+[package]
+name = "sd-encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encoding detection (BOM/UTF-8/chardetng + script scoring, mojibake repair) and conversion between legacy codepages and Unicode"
+
+[dependencies]
+encoding_rs.workspace = true
+chardetng.workspace = true
+serde.workspace = true
