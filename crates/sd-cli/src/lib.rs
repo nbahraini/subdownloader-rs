@@ -1,12 +1,13 @@
 //! Command-line interface, flag-compatible with the original SubDownloader
 //! (`-g/-c/-D/-U/-L/-V/-l/-i/--rename-*/--sol/--los/-u/-p/-q/-d`) plus a few
 //! modern additions (`--provider`, `--api-key`, `--best`, `--dry-run`,
-//! `--hash`). Parsing is hand-rolled so the original short-flag semantics
+//! `--hash`, `--proxy`/`--proxy-test`, `--subdl-api-key`). Parsing is hand-rolled so the original short-flag semantics
 //! (e.g. `-V` taking following paths) keep working, and so it is unit
 //! testable without a process.
 
 use sd_core::{
-    parse_language_list, AppConfig, OverwritePolicy, RenamePolicy, APP_NAME, APP_VERSION,
+    parse_language_list, AppConfig, OverwritePolicy, ProxyConfig, ProxyMode, RenamePolicy,
+    APP_NAME, APP_VERSION,
 };
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -44,6 +45,15 @@ pub struct CliArgs {
     pub debug: bool,
     pub providers: Vec<String>,
     pub api_key: Option<String>,
+    /// --subdl-api-key (overrides SUBDL_API_KEY and the config file).
+    pub subdl_api_key: Option<String>,
+    /// --proxy <url|none|system>: overrides the configured proxy for
+    /// this run only (never saved). Parsed/validated at parse time.
+    pub proxy: Option<ProxyConfig>,
+    /// --proxy-test: test the configured/--proxy proxy and exit.
+    pub proxy_test: bool,
+    /// --proxy-detect <host:port>: probe what protocol the port speaks.
+    pub proxy_detect: Option<(String, u16)>,
     pub recursive: Option<bool>,
     pub best: bool,
     pub dry_run: bool,
@@ -123,8 +133,40 @@ ORIGINAL FLAGS (compatible with SubDownloader):
 
 ADDED FLAGS:
         --provider <ID>       Provider to use, repeatable:
-                              opensubtitles | thesubdb | gestdown | none
+                              opensubtitles | thesubdb | gestdown | subdl |
+                              subf2m | none
         --api-key <KEY>       OpenSubtitles API key (or OPENSUBTITLES_API_KEY)
+        --subdl-api-key <KEY> SubDL API key (or SUBDL_API_KEY; free key:
+                              subdl.com -> account -> API, 2,000 searches
+                              + 50 downloads/day)
+        --proxy <URL>         Proxy for this run, overriding Settings >
+                              Network: http://[user:pass@]host[:port],
+                              https://, socks4://, socks4a:// (remote DNS),
+                              socks5://, socks5h:// (remote DNS);
+                              also --proxy none (direct) / system.
+                              Manual proxies fail closed: no silent
+                              direct fallback.
+        --proxy-test          Test the configured (or --proxy) proxy,
+                              print latency + exit IP + which endpoint
+                              answered, exit nonzero on failure with a
+                              plain-language diagnosis. Endpoints tried
+                              in order: https://api.ipify.org?format=json,
+                              https://api64.ipify.org?format=json,
+                              https://ifconfig.me/ip
+        --proxy-detect <H:P>  Probe host:port and report what it speaks
+                              (SOCKS5 / HTTP / SOCKS4 / nothing listening).
+                              Use when a proxy test fails: an HTTP setting
+                              on a SOCKS5 port dies with 'tunnel error:
+                              unexpected end of file'. localhost is probed
+                              as 127.0.0.1 and ::1 (on Windows localhost
+                              may resolve to ::1 while the proxy app
+                              listens IPv4-only; the app treats a manual
+                              localhost proxy as 127.0.0.1). To separate
+                              an app problem from a proxy-app problem,
+                              verify outside the app, e.g.:
+                              curl.exe --proxy socks5h://127.0.0.1:9080 https://api.ipify.org
+                              If curl fails too, the proxy app/upstream
+                              is the problem, not this app.
         --recursive           Search folders recursively (default)
         --no-recursive        Only the given folder level
         --best                Download best per language (default in download mode)
@@ -221,12 +263,21 @@ EXAMPLES:
     subdownloader --encoding-convert ~/Subs --recursive --to utf-8
     subdownloader --encoding-convert Movie.fa.srt --from windows-1256 --suffix .utf8
     subdownloader --convert Movie.srt --to-format srt --to-encoding windows-1256 --out Movie.fa.srt
+    subdownloader --proxy socks5h://127.0.0.1:1080 --proxy-test
+    subdownloader -c --proxy http://user:pass@proxy.example.com:3128 -V ~/Movies -l fa
+    subdownloader -c --provider subdl --provider subf2m -V Movie.2024.mkv -l fa
 
-Scraper sites (public pages) are primary; built-in definitions ship
-disabled/unverified until you enable + test them (GUI Settings > Sites).
-OpenSubtitles REST API is optional and needs your own free API key:
-opensubtitles.com -> Consumers. TheSubDB and Gestdown need no key.
-Upload works via TheSubDB only (OpenSubtitles has no REST upload).
+Default providers: TheSubDB, Gestdown, SubDL and Subf2m. SubDL uses its
+official API and needs a free key (subdl.com -> account -> API; without
+one it reports one clear line and the others still search). Subf2m needs
+no key and has plentiful Persian subtitles. Scraper sites (public pages)
+are also available; built-in definitions ship disabled/unverified until
+you enable + test them (GUI Settings > Sites) — including a SubDL web
+scraper kept only as a fallback, so SubDL is never searched twice.
+OpenSubtitles REST API is optional/off by default and needs your own key:
+opensubtitles.com -> Consumers. Upload works via TheSubDB only
+(OpenSubtitles has no REST upload). Proxy: GUI Settings > Network or
+--proxy above; it applies to all network traffic.
 ";
 
 pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
@@ -249,6 +300,9 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 "--lang" => add_languages(&mut out, value),
                 "--provider" => out.providers.push(value.to_ascii_lowercase()),
                 "--api-key" => out.api_key = Some(value.to_string()),
+                "--subdl-api-key" => out.subdl_api_key = Some(value.to_string()),
+                "--proxy" => out.proxy = Some(parse_proxy_arg(value)?),
+                "--proxy-detect" => out.proxy_detect = Some(parse_host_port(value)?),
                 "--user" => out.username = Some(value.to_string()),
                 "--pass" => out.password = Some(value.to_string()),
                 "--video" => out.videos.push(PathBuf::from(value)),
@@ -369,6 +423,16 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                     out.providers.push(v.to_ascii_lowercase());
                 }
                 "--api-key" => out.api_key = Some(next(&mut i, "--api-key")?),
+                "--subdl-api-key" => out.subdl_api_key = Some(next(&mut i, "--subdl-api-key")?),
+                "--proxy" => {
+                    let v = next(&mut i, "--proxy")?;
+                    out.proxy = Some(parse_proxy_arg(&v)?);
+                }
+                "--proxy-test" => out.proxy_test = true,
+                "--proxy-detect" => {
+                    let v = next(&mut i, "--proxy-detect")?;
+                    out.proxy_detect = Some(parse_host_port(&v)?);
+                }
                 "-u" | "--user" => out.username = Some(next(&mut i, "-u/--user")?),
                 "-p" | "--pass" => out.password = Some(next(&mut i, "-p/--pass")?),
                 "--subtitle" => out.subtitle = Some(PathBuf::from(next(&mut i, "--subtitle")?)),
@@ -526,6 +590,53 @@ fn add_languages(out: &mut CliArgs, value: &str) {
     }
 }
 
+/// Parse a `--proxy` value: a proxy URL (all schemes, `user:pass@`
+/// included) or the mode words `none`/`direct`/`system`.
+fn parse_proxy_arg(value: &str) -> Result<ProxyConfig, String> {
+    match ProxyMode::from_name(value) {
+        Some(ProxyMode::None) => Ok(ProxyConfig {
+            mode: ProxyMode::None,
+            ..ProxyConfig::default()
+        }),
+        Some(ProxyMode::System) => Ok(ProxyConfig {
+            mode: ProxyMode::System,
+            ..ProxyConfig::default()
+        }),
+        // "manual" alone carries no endpoint, and anything else must
+        // be a full URL — both go through parse_url for a clear error.
+        _ => ProxyConfig::parse_url(value).map_err(|e| format!("invalid --proxy: {e}")),
+    }
+}
+
+/// Parse `--proxy-detect` host:port (`[::1]:9080` for IPv6).
+fn parse_host_port(value: &str) -> Result<(String, u16), String> {
+    let value = value.trim();
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, rest) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid --proxy-detect '{value}': expected host:port"))?;
+        let port = rest
+            .strip_prefix(':')
+            .ok_or_else(|| format!("invalid --proxy-detect '{value}': expected host:port"))?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = value
+            .rsplit_once(':')
+            .ok_or_else(|| format!("invalid --proxy-detect '{value}': expected host:port"))?;
+        (host.to_string(), port)
+    };
+    if host.is_empty() {
+        return Err(format!("invalid --proxy-detect '{value}': empty host"));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid --proxy-detect '{value}': bad port"))?;
+    if port == 0 {
+        return Err(format!("invalid --proxy-detect '{value}': port 0"));
+    }
+    Ok((host, port))
+}
+
 fn parse_line_endings(value: &str) -> Result<String, String> {
     match value.to_ascii_lowercase().as_str() {
         "keep" | "crlf" | "lf" => Ok(value.to_ascii_lowercase()),
@@ -548,6 +659,10 @@ fn parse_threshold(value: &str) -> Result<u8, String> {
 /// True when these args should run the CLI instead of the GUI.
 pub fn wants_cli(args: &CliArgs) -> bool {
     args.list_sites
+        || args.proxy_test
+        || args.proxy_detect.is_some()
+        || args.proxy.is_some()
+        || args.subdl_api_key.is_some()
         || args.cli
         || args.help
         || args.version
@@ -570,6 +685,18 @@ fn apply_to_config(args: &CliArgs, config: &mut AppConfig) {
     }
     if let Some(key) = &args.api_key {
         config.opensubtitles_api_key = Some(key.clone());
+    }
+    // SubDL key precedence: --subdl-api-key > SUBDL_API_KEY > config.
+    if let Ok(key) = std::env::var("SUBDL_API_KEY") {
+        if !key.trim().is_empty() {
+            config.subdl_api_key = key.trim().to_string();
+        }
+    }
+    if let Some(key) = &args.subdl_api_key {
+        config.subdl_api_key = key.trim().to_string();
+    }
+    if let Some(proxy) = &args.proxy {
+        config.proxy = proxy.clone();
     }
     if let Some(r) = args.rename {
         config.rename_policy = r;
@@ -608,6 +735,49 @@ pub fn run(args: CliArgs) -> i32 {
     if args.version {
         println!("{APP_NAME} {APP_VERSION}");
         return 0;
+    }
+    if let Some((host, port)) = &args.proxy_detect {
+        let detection = sd_net::detect_proxy(host, *port, std::time::Duration::from_secs(5));
+        println!("{}", detection.summary);
+        if !detection.detail.is_empty() {
+            println!("Detail: {}", detection.detail);
+        }
+        if let Some(kind) = detection.kind {
+            let host = detection.suggested_host.as_deref().unwrap_or(host);
+            println!("Try: --proxy {}://{}:{}", kind.scheme(), host, port);
+            return 0;
+        }
+        return 1;
+    }
+    if args.proxy_test {
+        let mut config = AppConfig::load();
+        apply_to_config(&args, &mut config);
+        if !args.quiet {
+            println!(
+                "Testing proxy {} via {} …",
+                config.proxy.display_masked(),
+                sd_net::TEST_ENDPOINTS.join(", ")
+            );
+        }
+        return match sd_net::test_proxy_with_fallback(&config.proxy) {
+            Ok(report) => {
+                println!(
+                    "Proxy test OK ({}): {:.0} ms{}, answered by {}",
+                    config.proxy.display_masked(),
+                    report.latency.as_secs_f64() * 1000.0,
+                    report
+                        .exit_ip
+                        .map(|ip| format!(", exit IP {ip}"))
+                        .unwrap_or_default(),
+                    report.endpoint
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("Proxy test failed: {e}");
+                1
+            }
+        };
     }
     if args.list_sites {
         let config = AppConfig::load();
@@ -662,7 +832,13 @@ pub fn run(args: CliArgs) -> i32 {
         (Some(u), Some(p)) => Some((u.as_str(), p.as_str())),
         _ => None,
     };
-    let (registry, login_error) = sd_engine::default_registry_with_login(&config, login);
+    let (registry, login_error) = match sd_engine::default_registry_with_login(&config, login) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
     if let Some(err) = login_error {
         eprintln!("OpenSubtitles login failed (continuing with API-key quota): {err}");
     } else if login.is_some() && !args.quiet {
@@ -773,7 +949,7 @@ fn run_list(
         );
         for (idx, c) in result.candidates.iter().enumerate() {
             println!(
-                "  {:>3}  {:<4} {:<22} {:>6.0} {:>8}  {}{}  [{}]",
+                "  {:>3}  {:<4} {:<22} {:>6.0} {:>8}  {}{}{}  [{}]",
                 idx + 1,
                 c.language,
                 c.provider_id,
@@ -781,6 +957,7 @@ fn run_list(
                 c.download_count,
                 c.release,
                 if c.hearing_impaired { " [HI]" } else { "" },
+                if c.season_pack { " [season pack]" } else { "" },
                 c.match_explanation
             );
         }
@@ -806,11 +983,12 @@ fn run_interactive(
         println!("\n{}", video.file_name());
         for (idx, c) in result.candidates.iter().enumerate() {
             println!(
-                "  {:>3}. [{}] {} {} (score {:.0}, {} downloads) [{}]",
+                "  {:>3}. [{}] {} {}{} (score {:.0}, {} downloads) [{}]",
                 idx + 1,
                 c.language,
                 c.provider_id,
                 c.release,
+                if c.season_pack { " [season pack]" } else { "" },
                 c.score,
                 c.download_count,
                 c.match_explanation
@@ -1551,12 +1729,14 @@ fn run_translate(args: &CliArgs, config: &AppConfig) -> i32 {
             args.translate_email
                 .clone()
                 .or_else(|| config.mymemory_email.clone()),
+            config.proxy.clone(),
         )),
         "libretranslate" | "libre" => Box::new(sd_translate::LibreTranslateProvider::new(
             args.translate_endpoint
                 .clone()
                 .unwrap_or_else(|| config.libretranslate_endpoint.clone()),
             config.libretranslate_api_key.clone(),
+            config.proxy.clone(),
         )),
         other => {
             eprintln!("Unknown translation provider '{other}' (mymemory|libretranslate)");
@@ -2232,6 +2412,73 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), persian);
         assert!(!dir.join("a.srt.bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_and_subdl_flags_parse_and_apply() {
+        use sd_core::ProxyKind;
+        // Space and = forms, auth, every scheme family.
+        let a = parse(&[
+            "--proxy",
+            "socks5h://user:pass@127.0.0.1:1080",
+            "--proxy-test",
+        ]);
+        let proxy = a.proxy.clone().unwrap();
+        assert_eq!(proxy.mode, ProxyMode::Manual);
+        assert_eq!(proxy.kind, ProxyKind::Socks5h);
+        assert_eq!((proxy.host.as_str(), proxy.port), ("127.0.0.1", 1080));
+        assert_eq!(proxy.username, "user");
+        assert!(a.proxy_test && wants_cli(&a));
+        let a = parse(&["--proxy=http://proxy.example.com:3128"]);
+        assert_eq!(a.proxy.unwrap().kind, ProxyKind::Http);
+        for (url, kind) in [
+            ("https://proxy.example.com", ProxyKind::Https),
+            ("socks4://alice@10.0.0.1:1080", ProxyKind::Socks4),
+            ("socks4a://10.0.0.1:9050", ProxyKind::Socks4a),
+            ("socks5://127.0.0.1:1080", ProxyKind::Socks5),
+        ] {
+            assert_eq!(parse(&["--proxy", url]).proxy.unwrap().kind, kind, "{url}");
+        }
+        assert_eq!(
+            parse(&["--proxy", "none"]).proxy.unwrap().mode,
+            ProxyMode::None
+        );
+        assert_eq!(
+            parse(&["--proxy", "system"]).proxy.unwrap().mode,
+            ProxyMode::System
+        );
+        // Bad URLs are rejected at parse time with a clear message.
+        for bad in [
+            "proxy.example.com:8080",
+            "ftp://proxy:21",
+            "socks5://",
+            "manual",
+        ] {
+            let err = parse_args(&["--proxy".into(), bad.into()]).unwrap_err();
+            assert!(err.contains("invalid --proxy"), "{bad}: {err}");
+        }
+        assert!(parse_args(&["--proxy".to_string()]).is_err());
+        // SubDL key, both forms; apply overrides config proxy + key.
+        let a = parse(&[
+            "--subdl-api-key=key123",
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+        ]);
+        assert_eq!(a.subdl_api_key.as_deref(), Some("key123"));
+        assert!(wants_cli(&a));
+        let mut config = AppConfig::default();
+        apply_to_config(&a, &mut config);
+        assert_eq!(config.subdl_api_key, "key123");
+        assert_eq!(config.proxy.kind, ProxyKind::Socks5);
+        assert_eq!(config.proxy.host, "127.0.0.1");
+        assert!(HELP.contains("--proxy") && HELP.contains("--subdl-api-key"));
+        let a = parse(&["--proxy-detect", "localhost:9080"]);
+        assert_eq!(a.proxy_detect, Some(("localhost".to_string(), 9080)));
+        assert!(wants_cli(&a));
+        let a = parse(&["--proxy-detect=[::1]:9080"]);
+        assert_eq!(a.proxy_detect, Some(("::1".to_string(), 9080)));
+        assert!(parse_args(&["--proxy-detect".into(), "noport".into()]).is_err());
+        assert!(HELP.contains("--proxy-detect") && HELP.contains("curl.exe"));
     }
 
     #[test]

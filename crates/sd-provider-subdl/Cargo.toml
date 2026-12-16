@@ -1,0 +1,14 @@
+[package]
+name = "sd-provider-subdl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SubDownloader-RS provider: SubDL (official API, free key)"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
+sd-providers = { path = "../sd-providers" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true

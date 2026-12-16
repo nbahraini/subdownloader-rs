@@ -7,7 +7,7 @@
 //! There is no documented REST upload endpoint, so upload is reported as
 //! unsupported rather than faked.
 
-use sd_core::{language_by_code, user_agent, SdError, SdResult, SubtitleCandidate};
+use sd_core::{language_by_code, user_agent, ProxyConfig, SdError, SdResult, SubtitleCandidate};
 use sd_providers::{Capabilities, DownloadedSubtitle, SearchQuery, SubtitleProvider};
 use serde::Deserialize;
 use std::sync::Mutex;
@@ -23,22 +23,23 @@ pub struct OpenSubtitlesProvider {
 }
 
 impl OpenSubtitlesProvider {
-    pub fn new(api_key: Option<String>) -> Self {
-        Self::with_base(api_key, DEFAULT_BASE.to_string())
+    pub fn new(api_key: Option<String>, proxy: &ProxyConfig) -> SdResult<Self> {
+        Self::with_base(api_key, DEFAULT_BASE.to_string(), proxy)
     }
 
-    pub fn with_base(api_key: Option<String>, base_url: String) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(user_agent())
-            .build()
-            .expect("reqwest client");
-        Self {
+    pub fn with_base(
+        api_key: Option<String>,
+        base_url: String,
+        proxy: &ProxyConfig,
+    ) -> SdResult<Self> {
+        let client = sd_net::build_client(proxy, &user_agent(), Duration::from_secs(30))
+            .map_err(SdError::Message)?;
+        Ok(Self {
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
             token: Mutex::new(None),
-        }
+        })
     }
 
     fn require_key(&self) -> SdResult<&str> {
@@ -360,7 +361,7 @@ mod tests {
 
     #[test]
     fn missing_key_and_unsupported_upload() {
-        let p = OpenSubtitlesProvider::new(None);
+        let p = OpenSubtitlesProvider::new(None, &ProxyConfig::default()).unwrap();
         assert!(matches!(
             p.search(&SearchQuery::default()),
             Err(SdError::MissingApiKey(_))

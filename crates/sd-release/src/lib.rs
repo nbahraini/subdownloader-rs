@@ -111,7 +111,8 @@ pub fn parse_release(name: &str) -> ReleaseTags {
         ..Default::default()
     };
 
-    // Season/episode: S01E02 or 1x02
+    // Season/episode: S01E02 or 1x02; a bare S01 (season pack) sets
+    // the season only.
     for t in &upper {
         if let Some(rest) = t.strip_prefix('S') {
             if let Some((s, e)) = rest.split_once('E') {
@@ -119,6 +120,12 @@ pub fn parse_release(name: &str) -> ReleaseTags {
                     tags.season = Some(s);
                     tags.episode = Some(e);
                 }
+            } else if tags.season.is_none()
+                && !rest.is_empty()
+                && rest.len() <= 2
+                && rest.chars().all(|c| c.is_ascii_digit())
+            {
+                tags.season = rest.parse::<u32>().ok();
             }
         }
         if tags.season.is_none() {
@@ -383,10 +390,29 @@ pub fn score_match(
             if s1 == s2 && e1 == e2 {
                 score += 80.0;
                 plus.push(format!("S{s1:02}E{e1:02}"));
+            } else if candidate.season_pack && s1 == s2 {
+                // A full-season pack contains the episode even when
+                // its release name starts at E01 (S01E1-13): credit
+                // it, below an exact single-episode match.
+                score += 40.0;
+                plus.push("season pack".into());
             } else {
                 score -= 500.0;
                 minus.push(format!("episode S{s2:02}E{e2:02}"));
             }
+        }
+        ((Some(s1), Some(_)), (Some(s2), None)) if candidate.season_pack => {
+            if s1 == s2 {
+                score += 40.0;
+                plus.push("season pack".into());
+            } else {
+                score -= 500.0;
+                minus.push(format!("season {s2} pack"));
+            }
+        }
+        ((Some(_), Some(_)), (None, None)) if candidate.season_pack => {
+            score += 40.0;
+            plus.push("season pack".into());
         }
         _ => {}
     }
@@ -585,6 +611,32 @@ mod tests {
         let ranked = rank_for_video(clean, vec![cam, bluray], &["en".into()], false);
         assert!(ranked[0].release.contains("BluRay"));
         assert!(ranked[1].match_explanation.contains("CAM"));
+    }
+
+    #[test]
+    fn season_pack_is_not_an_episode_mismatch() {
+        // Bare S01 parses as season-only.
+        let t = parse_release("Hannibal.S01.1080p.Bluray.x265-HiQVE");
+        assert_eq!((t.season, t.episode), (Some(1), None));
+
+        let video = "Hannibal.S01E05.720p.HDTV.x264-GRP.mkv";
+        let mut pack = cand("Hannibal.S01.1080p.Bluray.x265-HiQVE", "en", 10);
+        pack.season_pack = true;
+        let mut range_pack = cand("Hannibal.S01E1-13.HDTV.x264-LOL", "en", 10);
+        range_pack.season_pack = true;
+        let wrong_ep = cand("Hannibal.S01E01.720p.HDTV.x264-GRP", "en", 10);
+        let ranked = rank_for_video(
+            video,
+            vec![wrong_ep, pack, range_pack],
+            &["en".into()],
+            false,
+        );
+        // Both packs outrank the wrong single episode, with the pack
+        // credited in the explanation instead of an episode penalty.
+        assert!(ranked[0].season_pack && ranked[1].season_pack);
+        assert!(ranked[0].match_explanation.contains("+season pack"));
+        assert!(!ranked[2].season_pack);
+        assert!(ranked[2].match_explanation.contains("-episode"));
     }
 
     #[test]

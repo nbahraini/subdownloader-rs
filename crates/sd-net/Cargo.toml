@@ -1,0 +1,11 @@
+[package]
+name = "sd-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared HTTP client factory for SubDownloader-RS: proxy modes (none/system/manual HTTP/HTTPS/SOCKS4/4a/5/5h), fail-closed"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+reqwest.workspace = true
+serde_json.workspace = true

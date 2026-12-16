@@ -17,6 +17,7 @@
 //! takes effect even for cached cues. A corrupt cache file is ignored.
 
 use md5::{Digest, Md5};
+use sd_core::ProxyConfig;
 use sd_subtitle::Subtitle;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,12 +95,8 @@ pub trait TranslationProvider: Send + Sync {
 
 // ------------------------------------------------------------------ providers
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent(sd_core::user_agent())
-        .build()
-        .map_err(|e| format!("could not build HTTP client: {e}"))
+fn http_client(proxy: &ProxyConfig) -> Result<reqwest::blocking::Client, String> {
+    sd_net::build_client(proxy, &sd_core::user_agent(), Duration::from_secs(30))
 }
 
 fn snippet(body: &str) -> String {
@@ -117,11 +114,13 @@ fn snippet(body: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct MyMemoryProvider {
     pub email: Option<String>,
+    /// Proxy settings for every request (from the app config).
+    pub proxy: ProxyConfig,
 }
 
 impl MyMemoryProvider {
-    pub fn new(email: Option<String>) -> Self {
-        MyMemoryProvider { email }
+    pub fn new(email: Option<String>, proxy: ProxyConfig) -> Self {
+        MyMemoryProvider { email, proxy }
     }
 }
 
@@ -161,7 +160,7 @@ impl TranslationProvider for MyMemoryProvider {
         {
             params.push(("de", email.to_string()));
         }
-        let response = http_client()?
+        let response = http_client(&self.proxy)?
             .get("https://api.mymemory.translated.net/get")
             .query(&params)
             .send()
@@ -247,13 +246,17 @@ pub fn parse_mymemory_response(body: &str) -> Result<String, String> {
 pub struct LibreTranslateProvider {
     pub endpoint: String,
     pub api_key: Option<String>,
+    /// Proxy settings for every request (from the app config). Note the
+    /// default bypass list keeps a local LibreTranslate instance direct.
+    pub proxy: ProxyConfig,
 }
 
 impl LibreTranslateProvider {
-    pub fn new(endpoint: impl Into<String>, api_key: Option<String>) -> Self {
+    pub fn new(endpoint: impl Into<String>, api_key: Option<String>, proxy: ProxyConfig) -> Self {
         LibreTranslateProvider {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             api_key,
+            proxy,
         }
     }
 
@@ -263,7 +266,7 @@ impl LibreTranslateProvider {
 
     fn post_json(&self, path: &str, payload: serde_json::Value) -> Result<String, String> {
         let url = format!("{}{path}", self.base());
-        let response = http_client()?
+        let response = http_client(&self.proxy)?
             .post(&url)
             .json(&payload)
             .send()
@@ -1413,12 +1416,13 @@ mod tests {
 
     #[test]
     fn provider_metadata() {
-        let mm = MyMemoryProvider::new(None);
+        let mm = MyMemoryProvider::new(None, ProxyConfig::default());
         assert_eq!(mm.id(), "mymemory");
         assert!(!mm.supports_auto());
         assert_eq!(mm.max_chars_per_request(), 450);
         assert!(mm.limit_is_bytes());
-        let libre = LibreTranslateProvider::new("https://example.org/", None);
+        let libre =
+            LibreTranslateProvider::new("https://example.org/", None, ProxyConfig::default());
         assert_eq!(libre.id(), "libretranslate");
         assert!(libre.supports_auto());
         assert_eq!(libre.max_chars_per_request(), 1800);

@@ -8,7 +8,7 @@
 //! User-Agent format is required. HTTPS is tried first, falling back to
 //! the documented HTTP endpoint.
 
-use sd_core::{language_by_code, SdError, SdResult, SubtitleCandidate, APP_VERSION};
+use sd_core::{language_by_code, ProxyConfig, SdError, SdResult, SubtitleCandidate, APP_VERSION};
 use sd_providers::{
     Capabilities, DownloadedSubtitle, SearchQuery, SubtitleProvider, UploadRequest,
 };
@@ -23,27 +23,21 @@ pub struct TheSubDbProvider {
     client: reqwest::blocking::Client,
 }
 
-impl Default for TheSubDbProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TheSubDbProvider {
-    pub fn new() -> Self {
-        Self::with_bases(vec![
-            "https://api.thesubdb.com/".to_string(),
-            "http://api.thesubdb.com/".to_string(),
-        ])
+    pub fn new(proxy: &ProxyConfig) -> SdResult<Self> {
+        Self::with_bases(
+            vec![
+                "https://api.thesubdb.com/".to_string(),
+                "http://api.thesubdb.com/".to_string(),
+            ],
+            proxy,
+        )
     }
 
-    pub fn with_bases(bases: Vec<String>) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent(thesubdb_user_agent())
-            .build()
-            .expect("reqwest client");
-        Self { bases, client }
+    pub fn with_bases(bases: Vec<String>, proxy: &ProxyConfig) -> SdResult<Self> {
+        let client = sd_net::build_client(proxy, &thesubdb_user_agent(), Duration::from_secs(20))
+            .map_err(SdError::Message)?;
+        Ok(Self { bases, client })
     }
 
     /// GET with https->http fallback. Returns (status, headers, body).

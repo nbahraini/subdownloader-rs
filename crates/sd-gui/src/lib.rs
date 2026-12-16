@@ -1,7 +1,8 @@
 //! egui desktop GUI. All scanning/searching/downloading/translating runs on
 //! background threads and reports back over a channel, so the window never
 //! freezes. Pages: Main (search/download), Settings (general, sites,
-//! providers, translation, encoding), Translate/Convert, Subtitle Editor,
+//! providers, network/proxy, translation, encoding), Translate/Convert,
+//! Subtitle Editor,
 //! Encoding Converter. An
 //! always-visible status bar + log panel stay on screen on every page.
 //!
@@ -14,8 +15,8 @@ mod i18n;
 
 use i18n::tr;
 use sd_core::{
-    language_by_code, AppConfig, OverwritePolicy, RenamePolicy, SiteDefinition, SubtitleCandidate,
-    VideoFile, LANGUAGES,
+    language_by_code, AppConfig, OverwritePolicy, ProxyConfig, ProxyKind, ProxyMode, RenamePolicy,
+    SiteDefinition, SubtitleCandidate, VideoFile, LANGUAGES,
 };
 use sd_engine::{MatchConfidence, ProgressEvent, VideoSearchResult};
 use sd_subtitle::{Cue, Editor, StampPosition, SubFormat, Subtitle, SyncPoint};
@@ -356,6 +357,29 @@ fn collect_encoding_files(dir: &std::path::Path, recursive: bool, out: &mut Vec<
     }
 }
 
+/// Short proxy summary for the status bar / log. Never contains the
+/// password: `Direct`, `Proxy: system`, or
+/// `Proxy: socks5 127.0.0.1:1080`.
+fn proxy_status_label(proxy: &ProxyConfig) -> String {
+    match proxy.mode {
+        ProxyMode::None => "Direct".to_string(),
+        ProxyMode::System => "Proxy: system".to_string(),
+        ProxyMode::Manual => {
+            let host = proxy.host.trim();
+            let host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            if host.is_empty() {
+                format!("Proxy: {} (not configured)", proxy.kind.scheme())
+            } else {
+                format!("Proxy: {} {host}:{}", proxy.kind.scheme(), proxy.port)
+            }
+        }
+    }
+}
+
 fn confidence_color(conf: MatchConfidence) -> egui::Color32 {
     match conf {
         MatchConfidence::ExactHash => egui::Color32::from_rgb(50, 170, 80),
@@ -402,6 +426,7 @@ enum SettingsSection {
     General,
     Sites,
     Providers,
+    Network,
     Translation,
     Encoding,
     About,
@@ -474,6 +499,9 @@ enum WorkerMessage {
         failed: usize,
     },
     VideoInfoDone(VideoInfoData),
+    ProxyTestDone(Result<String, String>),
+    ProxyDetectDone(sd_net::ProxyDetection),
+    SubdlTestDone(Result<String, String>),
     UpdateDone(Result<(String, String, bool), String>),
     Log(String),
 }
@@ -938,6 +966,18 @@ pub struct SubDownloaderApp {
     settings_source_filter: String,
     settings_target_filter: String,
     api_key_input: String,
+    subdl_key_input: String,
+    show_subdl_key: bool,
+    subdl_test_running: bool,
+    subdl_test_result: String,
+    subdl_test_ok: bool,
+    proxy_url_input: String,
+    proxy_url_error: String,
+    proxy_show_password: bool,
+    proxy_test_running: bool,
+    proxy_test_result: String,
+    proxy_test_ok: bool,
+    proxy_detect_running: bool,
     username_input: String,
     password_input: String, // session only, never persisted
     mymemory_email_input: String,
@@ -987,6 +1027,8 @@ impl SubDownloaderApp {
     pub fn new(config: AppConfig) -> Self {
         let (tx, rx) = channel();
         let api_key_input = config.opensubtitles_api_key.clone().unwrap_or_default();
+        let subdl_key_input = config.subdl_api_key.clone();
+        let initial_proxy_status = proxy_status_label(&config.proxy);
         let username_input = config.opensubtitles_username.clone().unwrap_or_default();
         let mymemory_email_input = config.mymemory_email.clone().unwrap_or_default();
         let libre_key_input = config.libretranslate_api_key.clone().unwrap_or_default();
@@ -1049,11 +1091,14 @@ impl SubDownloaderApp {
             last_batch_backups: Vec::new(),
         };
         // SUBDOWNLOADER_VIEW selects the initial page (screenshots/smoke):
-        // settings | sites | translate | editor | encoding | main.
+        // settings | sites | providers | network | translate | editor |
+        // encoding | main.
         let view = std::env::var("SUBDOWNLOADER_VIEW").unwrap_or_default();
         let (page, settings_section) = match view.as_str() {
             "settings" => (Page::Settings, SettingsSection::General),
             "sites" => (Page::Settings, SettingsSection::Sites),
+            "providers" | "settings-providers" => (Page::Settings, SettingsSection::Providers),
+            "network" | "settings-network" | "proxy" => (Page::Settings, SettingsSection::Network),
             "translate" => (Page::Translate, SettingsSection::General),
             "editor" => (Page::Editor, SettingsSection::General),
             "encoding" => (Page::Encoding, SettingsSection::General),
@@ -1071,6 +1116,18 @@ impl SubDownloaderApp {
             settings_source_filter: String::new(),
             settings_target_filter: String::new(),
             api_key_input,
+            subdl_key_input,
+            show_subdl_key: false,
+            subdl_test_running: false,
+            subdl_test_result: String::new(),
+            subdl_test_ok: false,
+            proxy_url_input: String::new(),
+            proxy_url_error: String::new(),
+            proxy_show_password: false,
+            proxy_test_running: false,
+            proxy_test_result: String::new(),
+            proxy_test_ok: false,
+            proxy_detect_running: false,
             username_input,
             password_input: String::new(),
             mymemory_email_input,
@@ -1081,7 +1138,7 @@ impl SubDownloaderApp {
             activity: Activity::Idle,
             current_file: String::new(),
             last_action: "Ready — add files or a folder, or drag & drop".into(),
-            log: vec!["SubDownloader-RS ready".into()],
+            log: vec!["SubDownloader-RS ready".into(), initial_proxy_status],
             tx,
             rx,
             busy: false,
@@ -1180,6 +1237,7 @@ impl SubDownloaderApp {
         self.config.opensubtitles_username = opt(&self.username_input);
         self.config.mymemory_email = opt(&self.mymemory_email_input);
         self.config.libretranslate_api_key = opt(&self.libre_key_input);
+        self.config.subdl_api_key = self.subdl_key_input.trim().to_string();
         self.config.glossary = parse_glossary(&self.glossary_text);
         if let Ok(cps) = self.short_cps_settings_input.trim().parse::<f64>() {
             if cps > 0.0 {
@@ -1251,10 +1309,20 @@ impl SubDownloaderApp {
         let login = self.login();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (registry, login_error) = sd_engine::default_registry_with_login(
+            let (registry, login_error) = match sd_engine::default_registry_with_login(
                 &config,
                 login.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::Log(format!("{e}")));
+                    let _ = tx.send(WorkerMessage::SearchDone {
+                        results: Vec::new(),
+                        find_best,
+                    });
+                    return;
+                }
+            };
             if let Some(err) = login_error {
                 let _ = tx.send(WorkerMessage::Log(format!(
                     "OpenSubtitles login failed (API-key quota applies): {err}"
@@ -1305,10 +1373,20 @@ impl SubDownloaderApp {
         let login = self.login();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (registry, _login_error) = sd_engine::default_registry_with_login(
+            let (registry, _login_error) = match sd_engine::default_registry_with_login(
                 &config,
                 login.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::Log(format!("{e}")));
+                    let _ = tx.send(WorkerMessage::DownloadDone {
+                        downloaded: 0,
+                        failed: jobs.len(),
+                    });
+                    return;
+                }
+            };
             let progress_tx = tx.clone();
             let progress = move |event: ProgressEvent| {
                 let _ = progress_tx.send(WorkerMessage::Progress(event));
@@ -1360,10 +1438,21 @@ impl SubDownloaderApp {
         let login = self.login();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let (registry, _login_error) = sd_engine::default_registry_with_login(
+            let (registry, _login_error) = match sd_engine::default_registry_with_login(
                 &config,
                 login.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::DownloadForTranslateDone {
+                        path: None,
+                        source,
+                        target,
+                        error: Some(e.to_string()),
+                    });
+                    return;
+                }
+            };
             let progress_tx = tx.clone();
             let progress = move |event: ProgressEvent| {
                 let _ = progress_tx.send(WorkerMessage::Progress(event));
@@ -1411,7 +1500,13 @@ impl SubDownloaderApp {
         let config = self.config.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let registry = sd_engine::default_registry(&config);
+            let registry = match sd_engine::default_registry(&config) {
+                Ok(registry) => registry,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::UploadDone(Err(e.to_string())));
+                    return;
+                }
+            };
             let result = sd_engine::upload_subtitle(
                 &registry,
                 "thesubdb",
@@ -1433,9 +1528,19 @@ impl SubDownloaderApp {
         self.test_output = format!("Testing {} …", def.name);
         let sample = self.test_query.clone();
         let languages = self.config.languages.clone();
+        let proxy = self.config.proxy.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let provider = sd_scraper::SiteProvider::new(def.clone());
+            let provider = match sd_scraper::SiteProvider::new(def.clone(), &proxy) {
+                Ok(provider) => provider,
+                Err(e) => {
+                    let _ = tx.send(WorkerMessage::SiteTestDone(format!(
+                        "{}: test failed: {e}",
+                        def.name
+                    )));
+                    return;
+                }
+            };
             let (title, year) = match sample.rsplit_once(' ') {
                 Some((t, y)) if y.parse::<u32>().is_ok() => (t.to_string(), y.parse::<u32>().ok()),
                 _ => (sample.clone(), None),
@@ -1493,6 +1598,7 @@ impl SubDownloaderApp {
         let email = self.config.mymemory_email.clone();
         let endpoint = self.config.libretranslate_endpoint.clone();
         let api_key = self.config.libretranslate_api_key.clone();
+        let proxy = self.config.proxy.clone();
         let glossary = self.config.glossary.clone();
         let cache_dir =
             AppConfig::config_path().and_then(|p| p.parent().map(|d| d.join("translate-cache")));
@@ -1515,9 +1621,11 @@ impl SubDownloaderApp {
         std::thread::spawn(move || {
             let provider: Box<dyn sd_translate::TranslationProvider> =
                 if provider_id == "libretranslate" {
-                    Box::new(sd_translate::LibreTranslateProvider::new(endpoint, api_key))
+                    Box::new(sd_translate::LibreTranslateProvider::new(
+                        endpoint, api_key, proxy,
+                    ))
                 } else {
-                    Box::new(sd_translate::MyMemoryProvider::new(email))
+                    Box::new(sd_translate::MyMemoryProvider::new(email, proxy))
                 };
             let opts = sd_translate::TranslateOptions {
                 cache_dir,
@@ -1851,10 +1959,69 @@ impl SubDownloaderApp {
                     let status = self.update_status.clone();
                     self.log(status);
                 }
+                WorkerMessage::ProxyTestDone(result) => {
+                    self.proxy_test_running = false;
+                    match result {
+                        Ok(msg) => {
+                            self.proxy_test_ok = true;
+                            self.proxy_test_result = msg.clone();
+                            self.log(msg);
+                        }
+                        Err(e) => {
+                            self.proxy_test_ok = false;
+                            self.proxy_test_result = e.clone();
+                            self.log(e);
+                        }
+                    }
+                }
+                WorkerMessage::ProxyDetectDone(detection) => {
+                    self.proxy_detect_running = false;
+                    let mut msg = detection.summary.clone();
+                    if let Some(kind) = detection.kind {
+                        self.config.proxy.mode = ProxyMode::Manual;
+                        self.config.proxy.kind = kind;
+                        if kind == ProxyKind::Socks5 {
+                            // Remote DNS is the safer default for a
+                            // freshly detected SOCKS5 port.
+                            self.config.proxy.kind = ProxyKind::Socks5h;
+                            msg.push_str(" Type set to SOCKS5h (remote DNS).");
+                        } else {
+                            msg.push_str(&format!(" Type set to {}.", kind.label()));
+                        }
+                        if !kind.supports_password() {
+                            self.config.proxy.password.clear();
+                        }
+                    }
+                    if let Some(host) = &detection.suggested_host {
+                        self.config.proxy.host = host.clone();
+                    }
+                    self.proxy_test_ok = detection.kind.is_some();
+                    self.proxy_test_result = msg.clone();
+                    self.log(format!("Proxy detect: {msg} [{}]", detection.detail));
+                }
+                WorkerMessage::SubdlTestDone(result) => {
+                    self.subdl_test_running = false;
+                    match result {
+                        Ok(msg) => {
+                            self.subdl_test_ok = true;
+                            self.subdl_test_result = msg.clone();
+                            self.log(msg);
+                        }
+                        Err(e) => {
+                            self.subdl_test_ok = false;
+                            self.subdl_test_result = e.clone();
+                            self.log(e);
+                        }
+                    }
+                }
                 WorkerMessage::Log(line) => self.log(line),
             }
         }
-        if self.busy {
+        if self.busy
+            || self.proxy_test_running
+            || self.proxy_detect_running
+            || self.subdl_test_running
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -2366,6 +2533,16 @@ impl SubDownloaderApp {
                     self.settings_section = SettingsSection::Sites;
                     self.go_to_page(Page::Settings);
                 }
+                if ui.button("Providers…").clicked() {
+                    ui.close_menu();
+                    self.settings_section = SettingsSection::Providers;
+                    self.go_to_page(Page::Settings);
+                }
+                if ui.button("Network / Proxy…").clicked() {
+                    ui.close_menu();
+                    self.settings_section = SettingsSection::Network;
+                    self.go_to_page(Page::Settings);
+                }
                 if ui.button("Translation…").clicked() {
                     ui.close_menu();
                     self.settings_section = SettingsSection::Translation;
@@ -2424,6 +2601,8 @@ impl SubDownloaderApp {
              show the real string because egui has no bidi shaping — typing \
              RTL in the editor works but displays left-to-right.\n\
              • TheSubDB upload only; Gestdown is TV-only.\n\
+             • SubDL needs a free API key (Settings → Providers); Subf2m needs none.\n\
+             • Proxy (Settings → Network) applies to all network traffic and fails closed.\n\
              • Persian UI labels are stored in logical order; egui cannot shape RTL,              so they display left-to-right.",
         );
         ui.separator();
@@ -2622,10 +2801,42 @@ impl SubDownloaderApp {
     }
 
     fn provider_toggles(&mut self, ui: &mut egui::Ui) {
-        for (id, label) in [
-            ("opensubtitles", "OpenSubtitles API (optional, your key)"),
-            ("thesubdb", "TheSubDB (no key, upload)"),
-            ("gestdown", "Gestdown / Addic7ed (TV only)"),
+        self.provider_toggles_detailed(ui, false);
+    }
+
+    /// Provider checkboxes; `detailed` adds a one-line description
+    /// under each (Settings → Providers; the main side panel stays
+    /// compact).
+    fn provider_toggles_detailed(&mut self, ui: &mut egui::Ui, detailed: bool) {
+        for (id, label, description) in [
+            (
+                "subdl",
+                "SubDL API (free key)",
+                "Official SubDL API, movies + TV. Needs a free API key below; \
+                 without one it reports one clear line and the other \
+                 providers still search.",
+            ),
+            (
+                "subf2m",
+                "Subf2m (no key, Persian available)",
+                "subf2m.co public pages, no key needed. Plentiful Persian \
+                 (Farsi) subtitles; season packs are flagged in the list.",
+            ),
+            (
+                "thesubdb",
+                "TheSubDB (no key, upload)",
+                "Hash-matched subtitles (frame-synced); the only upload provider.",
+            ),
+            (
+                "gestdown",
+                "Gestdown / Addic7ed (TV only)",
+                "TV episodes by show title + season/episode, no key.",
+            ),
+            (
+                "opensubtitles",
+                "OpenSubtitles API (optional, your key)",
+                "Optional, off by default: needs your own API key (below).",
+            ),
         ] {
             let mut enabled = self.config.provider_enabled(id);
             if ui.checkbox(&mut enabled, label).changed() {
@@ -2634,6 +2845,11 @@ impl SubDownloaderApp {
                 } else {
                     self.config.enabled_providers.retain(|p| p != id);
                 }
+            }
+            if detailed {
+                ui.indent(format!("provider-desc-{id}"), |ui| {
+                    ui.small(description);
+                });
             }
         }
     }
@@ -2825,10 +3041,18 @@ impl SubDownloaderApp {
                                     let conf = sd_engine::match_confidence(&cand);
                                     ui.colored_label(confidence_color(conf), conf.label());
                                     ui.label(&cand.provider_id);
-                                    ui.label(if cand.release.is_empty() {
-                                        cand.file_name.clone().unwrap_or_default()
-                                    } else {
-                                        cand.release.clone()
+                                    ui.horizontal(|ui| {
+                                        ui.label(if cand.release.is_empty() {
+                                            cand.file_name.clone().unwrap_or_default()
+                                        } else {
+                                            cand.release.clone()
+                                        });
+                                        if cand.season_pack {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(90, 140, 220),
+                                                "[season pack]",
+                                            );
+                                        }
                                     });
                                     ui.label(if cand.hash_match { "match" } else { "—" });
                                     ui.label(format!("{:.0}", cand.score));
@@ -2866,6 +3090,7 @@ impl SubDownloaderApp {
                     (SettingsSection::General, tr(&lang, "general")),
                     (SettingsSection::Sites, tr(&lang, "sites")),
                     (SettingsSection::Providers, tr(&lang, "providers")),
+                    (SettingsSection::Network, tr(&lang, "network")),
                     (SettingsSection::Translation, tr(&lang, "translation")),
                     (SettingsSection::Encoding, tr(&lang, "encoding")),
                     (SettingsSection::About, tr(&lang, "about")),
@@ -2890,6 +3115,7 @@ impl SubDownloaderApp {
                 SettingsSection::General => self.settings_general(ui),
                 SettingsSection::Sites => self.sites_ui(ui),
                 SettingsSection::Providers => self.settings_providers(ui),
+                SettingsSection::Network => self.settings_network(ui),
                 SettingsSection::Translation => self.settings_translation(ui),
                 SettingsSection::Encoding => self.settings_encoding(ui),
                 SettingsSection::About => self.about_ui(ui),
@@ -3039,8 +3265,60 @@ impl SubDownloaderApp {
 
     fn settings_providers(&mut self, ui: &mut egui::Ui) {
         ui.heading("Providers");
-        self.provider_toggles(ui);
+        ui.label(
+            "Enabled providers are searched together; all candidates land in \
+             one list per video. Changes apply to the next search without a \
+             restart; press “Save settings” to persist them.",
+        );
+        self.provider_toggles_detailed(ui, true);
         ui.separator();
+        ui.strong("SubDL");
+        ui.label("SubDL API key:");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.subdl_key_input)
+                    .password(!self.show_subdl_key)
+                    .desired_width(320.0)
+                    .hint_text("your free SubDL API key"),
+            );
+            ui.checkbox(&mut self.show_subdl_key, "Show");
+            if ui
+                .add_enabled(!self.subdl_test_running, egui::Button::new("Test key"))
+                .clicked()
+            {
+                self.start_subdl_test();
+            }
+            if self.subdl_test_running {
+                ui.spinner();
+                ui.label("Testing…");
+            }
+        });
+        ui.small("Free key: subdl.com -> account -> API (2,000 searches + 50 downloads/day).");
+        ui.small(
+            "Without a key, SubDL reports one clear line per search and the \
+             other providers are unaffected. The key is stored in the local \
+             config file (like the other API keys) and is never logged. \
+             The built-in SubDL web-scraper site stays disabled as a \
+             fallback only, so SubDL is never searched twice.",
+        );
+        if !self.subdl_test_result.is_empty() {
+            let color = if self.subdl_test_ok {
+                egui::Color32::from_rgb(50, 170, 80)
+            } else {
+                egui::Color32::from_rgb(210, 80, 60)
+            };
+            ui.colored_label(color, &self.subdl_test_result);
+        }
+        ui.separator();
+        ui.strong("Subf2m");
+        ui.small(
+            "No key needed, Persian available: subf2m.co public pages are \
+             searched directly (about 1 request/second). Full-season packs \
+             are shown with a [season pack] badge; downloading one extracts \
+             the wanted episode.",
+        );
+        ui.separator();
+        ui.strong("OpenSubtitles");
         ui.label("OpenSubtitles API key (opensubtitles.com → Consumers):");
         ui.add(
             egui::TextEdit::singleline(&mut self.api_key_input)
@@ -3051,6 +3329,335 @@ impl SubDownloaderApp {
         ui.text_edit_singleline(&mut self.username_input);
         ui.label("Password (session only, never saved):");
         ui.add(egui::TextEdit::singleline(&mut self.password_input).password(true));
+    }
+
+    /// Test the SubDL key currently in the form (before saving), using
+    /// the current proxy settings, on a worker thread.
+    fn start_subdl_test(&mut self) {
+        if self.subdl_test_running {
+            return;
+        }
+        self.subdl_test_running = true;
+        self.subdl_test_result.clear();
+        let key = self.subdl_key_input.trim().to_string();
+        let proxy = self.config.proxy.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = sd_provider_subdl::test_api_key(&key, &proxy);
+            let _ = tx.send(WorkerMessage::SubdlTestDone(result));
+        });
+    }
+
+    /// Test the proxy settings currently in the form (before saving)
+    /// on a worker thread.
+    fn start_proxy_test(&mut self) {
+        if self.proxy_test_running {
+            return;
+        }
+        self.proxy_test_running = true;
+        self.proxy_test_result.clear();
+        let proxy = self.config.proxy.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = sd_net::test_proxy_with_fallback(&proxy).map(|report| {
+                format!(
+                    "Proxy test OK ({}): {:.0} ms{}, answered by {}",
+                    proxy.display_masked(),
+                    report.latency.as_secs_f64() * 1000.0,
+                    report
+                        .exit_ip
+                        .map(|ip| format!(", exit IP {ip}"))
+                        .unwrap_or_default(),
+                    report.endpoint
+                )
+            });
+            let _ = tx.send(WorkerMessage::ProxyTestDone(result));
+        });
+    }
+
+    /// Probe the entered host/port to identify the proxy protocol
+    /// (SOCKS5/HTTP/SOCKS4/nothing) on a worker thread. The result
+    /// handler applies the detected type (and a suggested host, e.g.
+    /// 127.0.0.1 instead of localhost) to the form.
+    fn start_proxy_detect(&mut self) {
+        if self.proxy_detect_running {
+            return;
+        }
+        self.proxy_detect_running = true;
+        self.proxy_test_result.clear();
+        let host = self.config.proxy.host.clone();
+        let port = self.config.proxy.port;
+        let timeout =
+            std::time::Duration::from_secs(self.config.proxy.connect_timeout_secs.clamp(1, 10));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let detection = sd_net::detect_proxy(&host, port, timeout);
+            let _ = tx.send(WorkerMessage::ProxyDetectDone(detection));
+        });
+    }
+
+    fn settings_network(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Network / Proxy");
+        ui.label(
+            "The proxy applies to ALL network traffic: providers, scraper \
+             sites, translation and the update check. Changes take effect \
+             on the next search/download without a restart (clients are \
+             rebuilt per operation); press “Save settings” to persist them.",
+        );
+        ui.horizontal(|ui| {
+            ui.strong("Current:");
+            ui.label(proxy_status_label(&self.config.proxy));
+        });
+        ui.separator();
+        ui.strong("Mode");
+        for (mode, label) in [
+            (ProxyMode::None, "None (direct)"),
+            (ProxyMode::System, "System (env + OS proxy)"),
+            (ProxyMode::Manual, "Manual"),
+        ] {
+            ui.radio_value(&mut self.config.proxy.mode, mode, label);
+        }
+        match self.config.proxy.mode {
+            ProxyMode::None => {
+                ui.small("Direct connections; environment/system proxy settings are ignored.");
+            }
+            ProxyMode::System => {
+                ui.small(
+                    "Uses HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY and, \
+                     on Windows/macOS, the operating-system proxy settings.",
+                );
+            }
+            ProxyMode::Manual => {}
+        }
+        ui.separator();
+        ui.strong("Paste a proxy URL");
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.proxy_url_input)
+                    .desired_width(420.0)
+                    .hint_text("socks5h://user:pass@127.0.0.1:1080"),
+            );
+            if ui.button("Apply URL").clicked() {
+                match ProxyConfig::parse_url(&self.proxy_url_input) {
+                    Ok(mut parsed) => {
+                        // Keep the user's bypass list / timeout.
+                        parsed.no_proxy = self.config.proxy.no_proxy.clone();
+                        parsed.connect_timeout_secs = self.config.proxy.connect_timeout_secs;
+                        let masked = parsed.display_masked();
+                        self.config.proxy = parsed;
+                        self.proxy_url_error.clear();
+                        self.proxy_url_input.clear();
+                        self.log(format!("Proxy set from URL: {masked}"));
+                    }
+                    Err(e) => self.proxy_url_error = e,
+                }
+            }
+        });
+        if !self.proxy_url_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(210, 80, 60), &self.proxy_url_error);
+        }
+        ui.separator();
+        ui.strong("Manual proxy");
+        let manual = self.config.proxy.mode == ProxyMode::Manual;
+        ui.add_enabled_ui(manual, |ui| {
+            egui::Grid::new("proxy_form")
+                .num_columns(2)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Type:");
+                    let before = self.config.proxy.kind;
+                    egui::ComboBox::from_id_salt("proxy_kind")
+                        .selected_text(self.config.proxy.kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in ProxyKind::ALL {
+                                ui.selectable_value(
+                                    &mut self.config.proxy.kind,
+                                    kind,
+                                    kind.label(),
+                                );
+                            }
+                        });
+                    if self.config.proxy.kind != before
+                        && !self.config.proxy.kind.supports_password()
+                    {
+                        // SOCKS4/4a cannot carry a password; clear it so
+                        // the (disabled) field never blocks validation.
+                        self.config.proxy.password.clear();
+                    }
+                    ui.end_row();
+
+                    ui.label("Remote DNS:");
+                    if self.config.proxy.kind.is_socks() {
+                        let mut remote = self.config.proxy.kind.remote_dns();
+                        if ui
+                            .checkbox(&mut remote, "Proxy resolves hostnames (SOCKS4a / SOCKS5h)")
+                            .changed()
+                        {
+                            self.config.proxy.kind = self.config.proxy.kind.with_remote_dns(remote);
+                        }
+                    } else {
+                        ui.small("HTTP/HTTPS proxies always receive the target hostname.");
+                    }
+                    ui.end_row();
+
+                    ui.label("Host:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.proxy.host)
+                            .desired_width(280.0)
+                            .hint_text("127.0.0.1 or proxy.example.com"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Port:");
+                    ui.add(egui::DragValue::new(&mut self.config.proxy.port).range(1..=65535));
+                    ui.end_row();
+
+                    ui.label("Username:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.proxy.username)
+                            .desired_width(280.0)
+                            .hint_text(if self.config.proxy.kind.supports_password() {
+                                "optional"
+                            } else {
+                                "SOCKS4 userid (optional)"
+                            }),
+                    );
+                    ui.end_row();
+
+                    ui.label("Password:");
+                    ui.horizontal(|ui| {
+                        let supports = self.config.proxy.kind.supports_password();
+                        ui.add_enabled(
+                            supports,
+                            egui::TextEdit::singleline(&mut self.config.proxy.password)
+                                .password(!self.proxy_show_password)
+                                .desired_width(220.0),
+                        );
+                        ui.add_enabled_ui(supports, |ui| {
+                            ui.checkbox(&mut self.proxy_show_password, "Show");
+                        });
+                    });
+                    ui.end_row();
+                    if !self.config.proxy.kind.supports_password() {
+                        ui.label("");
+                        ui.small(
+                            "SOCKS4/SOCKS4a have no password — the username is \
+                             sent as the userid only.",
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("Bypass (no-proxy):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.proxy.no_proxy)
+                            .desired_width(320.0)
+                            .hint_text("localhost,127.0.0.1"),
+                    );
+                    ui.end_row();
+                    ui.label("");
+                    ui.small(
+                        "Comma-separated hosts/domains contacted directly. \
+                         The default (localhost,127.0.0.1) keeps loopback direct.",
+                    );
+                    ui.end_row();
+
+                    ui.label("Connect timeout:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.proxy.connect_timeout_secs)
+                                .range(1..=600),
+                        );
+                        ui.label("seconds");
+                    });
+                    ui.end_row();
+                });
+        });
+        if !manual {
+            ui.small("Select Manual above (or paste a proxy URL) to edit these fields.");
+        }
+        // Inline validation of the current form values.
+        match self.config.proxy.validate() {
+            Ok(()) => {
+                if manual {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(50, 170, 80),
+                        format!(
+                            "Proxy settings look valid: {}",
+                            self.config.proxy.display_masked()
+                        ),
+                    );
+                }
+            }
+            Err(e) => {
+                ui.colored_label(egui::Color32::from_rgb(210, 80, 60), e);
+            }
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let valid = self.config.proxy.validate().is_ok();
+            if ui
+                .add_enabled(
+                    valid && !self.proxy_test_running,
+                    egui::Button::new("Test proxy"),
+                )
+                .clicked()
+            {
+                self.start_proxy_test();
+            }
+            if self.proxy_test_running {
+                ui.spinner();
+                ui.label("Testing…");
+            }
+            if ui
+                .add_enabled(
+                    manual
+                        && !self.config.proxy.host.trim().is_empty()
+                        && !self.proxy_detect_running,
+                    egui::Button::new("Detect type"),
+                )
+                .clicked()
+            {
+                self.start_proxy_detect();
+            }
+            if self.proxy_detect_running {
+                ui.spinner();
+                ui.label("Probing…");
+            }
+            ui.small(format!(
+                "Test endpoints (tried in order): {}",
+                sd_net::TEST_ENDPOINTS.join(", ")
+            ));
+        });
+        ui.small(
+            "Tests the values currently in this form, before saving. Success \
+             shows latency, the exit IP and which endpoint answered; \
+             failures explain the likely cause (wrong type for the port, \
+             nothing listening, authentication, dead upstream). If the \
+             test fails, Detect type probes the port and sets the type for \
+             you. To separate an app problem from a proxy-app problem, \
+             verify outside the app in a terminal, e.g. \
+             curl.exe --proxy socks5h://127.0.0.1:9080 https://api.ipify.org \
+             (adjust type/port) — if curl fails too, the proxy app or its \
+             upstream is the problem, not this app. Note: host localhost \
+             is treated as 127.0.0.1, because localhost may resolve to ::1 \
+             while local proxy apps listen IPv4-only.",
+        );
+        if !self.proxy_test_result.is_empty() {
+            let color = if self.proxy_test_ok {
+                egui::Color32::from_rgb(50, 170, 80)
+            } else {
+                egui::Color32::from_rgb(210, 80, 60)
+            };
+            ui.colored_label(color, &self.proxy_test_result);
+        }
+        ui.separator();
+        ui.small(
+            "The proxy password is stored in the local config file (like the \
+             API keys; owner-only permissions on Unix) and is masked here \
+             and in every log line. A manual proxy is fail-closed: if it is \
+             invalid or unreachable, requests fail with a clear error — \
+             there is no silent fallback to a direct connection.",
+        );
     }
 
     fn settings_translation(&mut self, ui: &mut egui::Ui) {
@@ -4508,9 +5115,10 @@ impl SubDownloaderApp {
         }
         self.update_checking = true;
         self.update_status.clear();
+        let proxy = self.config.proxy.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = sd_engine::check_for_update(env!("CARGO_PKG_VERSION"))
+            let result = sd_engine::check_for_update(env!("CARGO_PKG_VERSION"), &proxy)
                 .map(|info| (info.latest, info.url, info.update_available));
             let _ = tx.send(WorkerMessage::UpdateDone(result));
         });
@@ -5304,6 +5912,8 @@ impl eframe::App for SubDownloaderApp {
                 ui.separator();
                 let total: usize = self.rows.iter().map(|r| r.candidates.len()).sum();
                 ui.label(format!("{total} candidate(s)"));
+                ui.separator();
+                ui.label(proxy_status_label(&self.config.proxy));
                 if !self.current_file.is_empty() {
                     ui.separator();
                     ui.label(format!("Current: {}", self.current_file));
@@ -5572,6 +6182,21 @@ mod tests {
         assert!(matches!(outcome, EncodingOutcome::Skipped));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proxy_status_label_never_shows_password() {
+        assert_eq!(proxy_status_label(&ProxyConfig::default()), "Direct");
+        let system = ProxyConfig {
+            mode: ProxyMode::System,
+            ..ProxyConfig::default()
+        };
+        assert_eq!(proxy_status_label(&system), "Proxy: system");
+        let manual = ProxyConfig::parse_url("socks5://alice:s3cret@127.0.0.1:1080").unwrap();
+        assert_eq!(proxy_status_label(&manual), "Proxy: socks5 127.0.0.1:1080");
+        assert!(!proxy_status_label(&manual).contains("s3cret"));
+        let v6 = ProxyConfig::parse_url("socks5h://[::1]:9050").unwrap();
+        assert_eq!(proxy_status_label(&v6), "Proxy: socks5h [::1]:9050");
     }
 
     #[test]

@@ -7,6 +7,7 @@ description = "Command-line interface, compatible with the original SubDownloade
 
 [dependencies]
 sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
 sd-hash = { path = "../sd-hash" }
 sd-scan = { path = "../sd-scan" }
 sd-providers = { path = "../sd-providers" }

@@ -7,6 +7,8 @@ description = "egui desktop GUI for SubDownloader-RS"
 
 [dependencies]
 sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
+sd-provider-subdl = { path = "../sd-provider-subdl" }
 sd-scan = { path = "../sd-scan" }
 sd-providers = { path = "../sd-providers" }
 sd-engine = { path = "../sd-engine" }

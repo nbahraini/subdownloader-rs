@@ -8,8 +8,8 @@
 //! on background threads and never freeze.
 
 use sd_core::{
-    language_already_present, subtitle_destination, AppConfig, OverwritePolicy, SdError, SdResult,
-    SubtitleCandidate, VideoFile,
+    language_already_present, subtitle_destination, AppConfig, OverwritePolicy, ProxyConfig,
+    SdError, SdResult, SubtitleCandidate, VideoFile,
 };
 use sd_providers::{DownloadedSubtitle, ProviderRegistry, SearchQuery, UploadRequest};
 use std::io::Read;
@@ -17,8 +17,13 @@ use std::path::{Path, PathBuf};
 
 /// Build the registry with every bundled provider. **This is the one line
 /// to extend when adding a provider crate.**
-pub fn default_registry(config: &AppConfig) -> ProviderRegistry {
-    default_registry_with_login(config, None).0
+///
+/// Every provider's HTTP client is built through `sd-net` with
+/// `config.proxy`, so proxy settings apply to all traffic. Invalid
+/// proxy settings are an error here (fail-closed: no provider is ever
+/// built with a direct client as a fallback).
+pub fn default_registry(config: &AppConfig) -> SdResult<ProviderRegistry> {
+    Ok(default_registry_with_login(config, None)?.0)
 }
 
 /// Like [`default_registry`], but logs in to OpenSubtitles first when
@@ -28,10 +33,12 @@ pub fn default_registry(config: &AppConfig) -> ProviderRegistry {
 pub fn default_registry_with_login(
     config: &AppConfig,
     login: Option<(&str, &str)>,
-) -> (ProviderRegistry, Option<String>) {
+) -> SdResult<(ProviderRegistry, Option<String>)> {
     let mut registry = ProviderRegistry::new();
-    let opensubtitles =
-        sd_provider_opensubtitles::OpenSubtitlesProvider::new(config.opensubtitles_api_key.clone());
+    let opensubtitles = sd_provider_opensubtitles::OpenSubtitlesProvider::new(
+        config.opensubtitles_api_key.clone(),
+        &config.proxy,
+    )?;
     let mut login_error = None;
     if let Some((user, pass)) = login {
         if let Err(e) = opensubtitles.login(user, pass) {
@@ -39,8 +46,22 @@ pub fn default_registry_with_login(
         }
     }
     registry.register(Box::new(opensubtitles));
-    registry.register(Box::new(sd_provider_thesubdb::TheSubDbProvider::new()));
-    registry.register(Box::new(sd_provider_gestdown::GestdownProvider::new()));
+    registry.register(Box::new(sd_provider_thesubdb::TheSubDbProvider::new(
+        &config.proxy,
+    )?));
+    registry.register(Box::new(sd_provider_gestdown::GestdownProvider::new(
+        &config.proxy,
+    )?));
+    // Default search list (v0.4): SubDL via its official API (free
+    // key from config; one clear error line until set) and Subf2m
+    // (keyless public pages).
+    registry.register(Box::new(sd_provider_subdl::SubdlProvider::new(
+        config.subdl_api_key.clone(),
+        &config.proxy,
+    )?));
+    registry.register(Box::new(sd_provider_subf2m::Subf2mProvider::new(
+        &config.proxy,
+    )?));
     // Scraper sites are primary: one provider per enabled site definition
     // (restricted by CLI --site when given).
     for site in &config.sites {
@@ -55,9 +76,12 @@ pub fn default_registry_with_login(
         {
             continue;
         }
-        registry.register(Box::new(sd_scraper::SiteProvider::new(site.clone())));
+        registry.register(Box::new(sd_scraper::SiteProvider::new(
+            site.clone(),
+            &config.proxy,
+        )?));
     }
-    (registry, login_error)
+    Ok((registry, login_error))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -224,9 +248,21 @@ pub fn extract_subtitle(
     downloaded: &DownloadedSubtitle,
     prefer_language: &str,
 ) -> SdResult<(Vec<u8>, Option<String>)> {
+    extract_subtitle_for(downloaded, prefer_language, None, None)
+}
+
+/// Like [`extract_subtitle`], but for TV the zip entry matching
+/// `season`/`episode` wins — essential for full-season packs
+/// (SubDL/Subf2m), whose archives hold every episode.
+pub fn extract_subtitle_for(
+    downloaded: &DownloadedSubtitle,
+    prefer_language: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> SdResult<(Vec<u8>, Option<String>)> {
     let bytes = &downloaded.bytes;
     if bytes.starts_with(b"PK\x03\x04") {
-        return extract_zip(bytes, prefer_language);
+        return extract_zip(bytes, prefer_language, season, episode);
     }
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut decoder = flate2::read::GzDecoder::new(bytes.as_slice());
@@ -241,7 +277,12 @@ pub fn extract_subtitle(
     Ok((bytes.clone(), downloaded.file_name.clone()))
 }
 
-fn extract_zip(bytes: &[u8], prefer_language: &str) -> SdResult<(Vec<u8>, Option<String>)> {
+fn extract_zip(
+    bytes: &[u8],
+    prefer_language: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> SdResult<(Vec<u8>, Option<String>)> {
     let cursor = std::io::Cursor::new(bytes.to_vec());
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| SdError::Invalid(format!("bad zip archive: {e}")))?;
@@ -256,6 +297,16 @@ fn extract_zip(bytes: &[u8], prefer_language: &str) -> SdResult<(Vec<u8>, Option
         }
         let lower = name.to_ascii_lowercase();
         let mut score = 0;
+        if let (Some(s), Some(e)) = (season, episode) {
+            // Season-pack archives: the wanted episode's entry must
+            // win over every other episode in the pack.
+            let tags = sd_release::parse_release(&name);
+            if tags.season == Some(s) && tags.episode == Some(e) {
+                score += 100;
+            } else if tags.episode.is_some() {
+                score -= 100;
+            }
+        }
         if lower.contains(&format!(".{}.", prefer_language.to_ascii_lowercase())) {
             score += 10;
         }
@@ -528,7 +579,12 @@ pub fn download_candidate(
         provider: provider.name().to_string(),
     });
     let downloaded = provider.download(candidate)?;
-    let (bytes, name) = extract_subtitle(&downloaded, &candidate.language)?;
+    let (bytes, name) = extract_subtitle_for(
+        &downloaded,
+        &candidate.language,
+        video.season,
+        video.episode,
+    )?;
     let bytes = maybe_convert_downloaded(bytes, config, &video.file_name(), progress);
     let dest = subtitle_destination(
         &video.path,
@@ -1151,24 +1207,25 @@ pub fn version_newer(latest: &str, current: &str) -> bool {
 }
 
 /// Manual update check against GitHub releases. Never called
-/// automatically by the engine; the UI wires it to a button.
-pub fn check_for_update(current: &str) -> Result<UpdateInfo, String> {
+/// automatically by the engine; the UI wires it to a button. Goes
+/// through the configured proxy like every other request.
+pub fn check_for_update(current: &str, proxy: &ProxyConfig) -> Result<UpdateInfo, String> {
     #[derive(serde::Deserialize)]
     struct Release {
         tag_name: String,
         #[serde(default)]
         html_url: String,
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(sd_core::user_agent())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = sd_net::build_client(
+        proxy,
+        &sd_core::user_agent(),
+        std::time::Duration::from_secs(15),
+    )?;
     let resp = client
         .get("https://api.github.com/repos/nbahraini/subdownloader-rs/releases/latest")
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| sd_net::friendly_error(proxy, &e))?;
     if resp.status().as_u16() == 404 {
         return Err("no releases published yet".to_string());
     }
@@ -1245,6 +1302,45 @@ mod tests {
         .unwrap();
         assert_eq!(bytes, b"persian");
         assert_eq!(name.as_deref(), Some("Movie.fa.srt"));
+    }
+
+    #[test]
+    fn extract_season_pack_picks_wanted_episode() {
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                ("Hannibal.S01E01.fa.srt", "episode one"),
+                ("Hannibal.S01E05.fa.srt", "episode five"),
+                ("Hannibal.S01E13.fa.srt", "episode thirteen"),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(body.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let downloaded = DownloadedSubtitle {
+            bytes: zip_bytes,
+            file_name: Some("season-pack.zip".into()),
+        };
+        let (bytes, name) = extract_subtitle_for(&downloaded, "fa", Some(1), Some(5)).unwrap();
+        assert_eq!(bytes, b"episode five");
+        assert_eq!(name.as_deref(), Some("Hannibal.S01E05.fa.srt"));
+    }
+
+    #[test]
+    fn default_registry_includes_subdl_and_subf2m() {
+        let config = AppConfig::default();
+        let registry = default_registry(&config).unwrap();
+        let ids = registry.ids();
+        assert!(ids.contains(&"subdl"), "{ids:?}");
+        assert!(ids.contains(&"subf2m"), "{ids:?}");
+        // Both are in the default search list.
+        assert!(config.provider_enabled("subdl"));
+        assert!(config.provider_enabled("subf2m"));
+        assert!(registry.get("subdl").unwrap().capabilities().needs_api_key);
+        assert!(!registry.get("subf2m").unwrap().capabilities().needs_api_key);
     }
 
     #[test]
@@ -1533,19 +1629,35 @@ mod tests {
     #[test]
     fn registry_has_providers_and_enabled_sites() {
         // Built-in sites ship disabled, so only API providers register.
-        let registry = default_registry(&AppConfig::default());
+        let registry = default_registry(&AppConfig::default()).unwrap();
         assert_eq!(
             registry.ids(),
-            vec!["opensubtitles", "thesubdb", "gestdown"]
+            vec!["opensubtitles", "thesubdb", "gestdown", "subdl", "subf2m"]
         );
         let mut config = AppConfig::default();
         config.sites[0].enabled = true;
-        let registry = default_registry(&config);
-        assert_eq!(registry.ids().len(), 4);
-        assert!(registry.ids()[3].starts_with("site:"));
+        let registry = default_registry(&config).unwrap();
+        assert_eq!(registry.ids().len(), 6);
+        assert!(registry.ids()[5].starts_with("site:"));
         // --site filter restricts scraper sites.
         config.site_filter = vec!["no such site".into()];
-        let registry = default_registry(&config);
-        assert_eq!(registry.ids().len(), 3);
+        let registry = default_registry(&config).unwrap();
+        assert_eq!(registry.ids().len(), 5);
+    }
+
+    #[test]
+    fn registry_fails_closed_on_invalid_proxy() {
+        // Manual proxy with no host: building the registry must error,
+        // never fall back to direct clients.
+        let mut config = AppConfig::default();
+        config.proxy = ProxyConfig::manual(sd_core::ProxyKind::Socks5, "", 1080);
+        let err = match default_registry(&config) {
+            Ok(_) => panic!("invalid proxy must not build a registry"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("invalid proxy settings"), "{err}");
+        // A valid manual proxy builds fine (no connection is made here).
+        config.proxy = ProxyConfig::manual(sd_core::ProxyKind::Socks5h, "127.0.0.1", 9050);
+        assert!(default_registry(&config).is_ok());
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "sd-provider-subf2m"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SubDownloader-RS provider: Subf2m (public pages, no key)"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
+sd-providers = { path = "../sd-providers" }
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

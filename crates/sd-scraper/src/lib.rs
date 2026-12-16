@@ -14,8 +14,8 @@
 //! of being hammered through.
 
 use sd_core::{
-    lang3, language_by_code, title_slug, user_agent, SdError, SdResult, SiteDefinition,
-    SubtitleCandidate,
+    lang3, language_by_code, title_slug, user_agent, ProxyConfig, SdError, SdResult,
+    SiteDefinition, SubtitleCandidate,
 };
 use sd_providers::{Capabilities, DownloadedSubtitle, SearchQuery, SubtitleProvider};
 use std::sync::Mutex;
@@ -29,23 +29,20 @@ pub struct SiteProvider {
 }
 
 impl SiteProvider {
-    pub fn new(def: SiteDefinition) -> Self {
+    pub fn new(def: SiteDefinition, proxy: &ProxyConfig) -> SdResult<Self> {
         let ua = def
             .user_agent
             .clone()
             .unwrap_or_else(|| format!("{} (+https://subdownloader.net/)", user_agent()));
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(ua)
-            .build()
-            .expect("reqwest client");
+        let client =
+            sd_net::build_client(proxy, &ua, Duration::from_secs(30)).map_err(SdError::Message)?;
         let provider_id = def.provider_id();
-        Self {
+        Ok(Self {
             def,
             provider_id,
             client,
             last_request: Mutex::new(None),
-        }
+        })
     }
 
     pub fn definition(&self) -> &SiteDefinition {

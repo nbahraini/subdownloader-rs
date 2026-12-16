@@ -8,7 +8,7 @@
 //! subtitles are skipped. HTTP 423 means the service is still fetching
 //! from Addic7ed; that surfaces as [`SdError::ProviderBusy`].
 
-use sd_core::{language_by_code, user_agent, SdError, SdResult, SubtitleCandidate};
+use sd_core::{language_by_code, user_agent, ProxyConfig, SdError, SdResult, SubtitleCandidate};
 use sd_providers::{Capabilities, DownloadedSubtitle, SearchQuery, SubtitleProvider};
 use serde::Deserialize;
 use std::time::Duration;
@@ -20,26 +20,17 @@ pub struct GestdownProvider {
     client: reqwest::blocking::Client,
 }
 
-impl Default for GestdownProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl GestdownProvider {
-    pub fn new() -> Self {
-        Self::with_base(DEFAULT_BASE.to_string())
+    pub fn new(proxy: &ProxyConfig) -> SdResult<Self> {
+        Self::with_base(DEFAULT_BASE.to_string(), proxy)
     }
-    pub fn with_base(base_url: String) -> Self {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent(user_agent())
-            .build()
-            .expect("reqwest client");
-        Self {
+    pub fn with_base(base_url: String, proxy: &ProxyConfig) -> SdResult<Self> {
+        let client = sd_net::build_client(proxy, &user_agent(), Duration::from_secs(30))
+            .map_err(SdError::Message)?;
+        Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
-        }
+        })
     }
 
     fn get_text(&self, path: &str) -> SdResult<String> {

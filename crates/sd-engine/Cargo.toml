@@ -7,12 +7,15 @@ description = "Batch orchestration: scan, hash, search, merge, download, extract
 
 [dependencies]
 sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
 sd-hash = { path = "../sd-hash" }
 sd-scan = { path = "../sd-scan" }
 sd-providers = { path = "../sd-providers" }
 sd-provider-opensubtitles = { path = "../sd-provider-opensubtitles" }
 sd-provider-thesubdb = { path = "../sd-provider-thesubdb" }
 sd-provider-gestdown = { path = "../sd-provider-gestdown" }
+sd-provider-subdl = { path = "../sd-provider-subdl" }
+sd-provider-subf2m = { path = "../sd-provider-subf2m" }
 sd-release = { path = "../sd-release" }
 sd-scraper = { path = "../sd-scraper" }
 sd-encoding = { path = "../sd-encoding" }

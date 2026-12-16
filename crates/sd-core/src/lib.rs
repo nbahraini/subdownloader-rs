@@ -5,6 +5,10 @@
 //! mappings), rename/overwrite policies, candidate scoring, persisted
 //! configuration and the shared error type.
 
+pub mod proxy;
+
+pub use proxy::{ProxyConfig, ProxyKind, ProxyMode};
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -308,6 +312,12 @@ pub struct SubtitleCandidate {
     pub download_count: u64,
     pub hearing_impaired: bool,
     pub foreign_parts_only: bool,
+    /// True when this is a full-season pack (archive holds many
+    /// episodes), not a single-episode subtitle. Scoring must not
+    /// treat it as an episode mismatch; extraction picks the wanted
+    /// episode out of the archive.
+    #[serde(default)]
+    pub season_pack: bool,
     /// True when the provider matched by file hash (perfect sync expected).
     pub hash_match: bool,
     pub uploader: Option<String>,
@@ -331,6 +341,7 @@ impl SubtitleCandidate {
             download_count: 0,
             hearing_impaired: false,
             foreign_parts_only: false,
+            season_pack: false,
             hash_match: false,
             uploader: None,
             download_url: None,
@@ -756,7 +767,7 @@ pub fn builtin_sites() -> Vec<SiteDefinition> {
             enabled: false,
             builtin: true,
             verified: false,
-            notes: "UNVERIFIED: Cloudflare challenge (HTTP 403) from the build VM; site may require JS rendering.".into(),
+            notes: "UNVERIFIED scraper fallback: Cloudflare challenge (HTTP 403) from the build VM. SubDL is in the default search list via its API provider (free API key in Settings > Providers); this site definition stays disabled so SubDL is not searched twice. Enable only as a manual fallback.".into(),
             base_url: "https://subdl.com".into(),
             search_url_template: "https://subdl.com/search?q={query}".into(),
             detail_step: true,
@@ -808,7 +819,8 @@ fn default_encoding_output_mode() -> String {
 #[serde(default)]
 pub struct AppConfig {
     /// Config schema version (2 = scraper sites added; 3 = translation
-    /// settings + SubSource built-in site; 4 = encoding settings).
+    /// settings + SubSource built-in site; 4 = encoding settings;
+    /// 5 = proxy settings + SubDL API key).
     #[serde(default)]
     pub schema_version: u32,
     pub languages: Vec<String>,
@@ -883,6 +895,15 @@ pub struct AppConfig {
     /// `"in_place_backup"` | `"suffix"` | `"output_folder"`.
     #[serde(default = "default_encoding_output_mode")]
     pub encoding_output_mode: String,
+    // --- proxy + SubDL (schema 5, v0.4) ---
+    /// Proxy settings for ALL network traffic (see `sd-net`). The
+    /// password, when set, lives in this file like the API keys.
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    /// Optional SubDL API key (empty = not configured). Masked in the
+    /// GUI; never logged.
+    #[serde(default)]
+    pub subdl_api_key: String,
     /// Runtime-only restriction from CLI --site (never persisted).
     #[serde(skip)]
     pub site_filter: Vec<String>,
@@ -894,7 +915,14 @@ impl Default for AppConfig {
             languages: vec!["en".to_string(), "fa".to_string()],
             // OpenSubtitles REST API is optional (needs the user's own
             // key): off by default, enabled in Settings/--provider.
-            enabled_providers: vec!["thesubdb".to_string(), "gestdown".to_string()],
+            // SubDL + Subf2m are in the default search list (v0.4);
+            // SubDL reports one clear line until a free API key is set.
+            enabled_providers: vec![
+                "thesubdb".to_string(),
+                "gestdown".to_string(),
+                "subdl".to_string(),
+                "subf2m".to_string(),
+            ],
             opensubtitles_api_key: None,
             opensubtitles_username: None,
             rename_policy: RenamePolicy::Video,
@@ -902,7 +930,7 @@ impl Default for AppConfig {
             convert_to_utf8: true,
             recursive: true,
             hearing_impaired: false,
-            schema_version: 4,
+            schema_version: 5,
             sites: builtin_sites(),
             sites_initialized: true,
             translation_provider: default_translation_provider(),
@@ -924,6 +952,8 @@ impl Default for AppConfig {
             encoding_backup: true,
             encoding_low_confidence_threshold: default_encoding_low_confidence_threshold(),
             encoding_output_mode: default_encoding_output_mode(),
+            proxy: ProxyConfig::default(),
+            subdl_api_key: String::new(),
             site_filter: Vec::new(),
         }
     }
@@ -957,6 +987,15 @@ impl AppConfig {
     /// the encoding settings (serde defaults), initialising
     /// `encoding_auto_convert_downloads` from the legacy
     /// `convert_to_utf8` flag so an old opt-out stays opted out.
+    /// Schema 4 -> 5 adds the proxy settings (default: no proxy) and
+    /// the SubDL API key (default: empty) via serde defaults, and
+    /// appends the new default providers `subdl` + `subf2m` to
+    /// `enabled_providers` (once, at migration; removing them later
+    /// is respected because the schema is then 5). Every other
+    /// existing setting is preserved. The built-in SubDL *scraper*
+    /// site stays as-is (disabled by default): the API provider is
+    /// the default SubDL entry, so there is no double search, and a
+    /// user-customised copy is never touched.
     pub fn normalize(&mut self) {
         if !self.sites_initialized {
             if self.sites.is_empty() {
@@ -976,6 +1015,18 @@ impl AppConfig {
         if self.schema_version < 4 {
             self.encoding_auto_convert_downloads = self.convert_to_utf8;
             self.schema_version = 4;
+        }
+        if self.schema_version < 5 {
+            for id in ["subdl", "subf2m"] {
+                if !self.enabled_providers.iter().any(|p| p == id) {
+                    self.enabled_providers.push(id.to_string());
+                }
+            }
+            self.schema_version = 5;
+        }
+        // Defensive cleanup of hand-edited proxy settings.
+        if self.proxy.connect_timeout_secs == 0 {
+            self.proxy.connect_timeout_secs = proxy::DEFAULT_CONNECT_TIMEOUT_SECS;
         }
         // Defensive cleanup of hand-edited encoding settings.
         if self.encoding_target.trim().is_empty() {
@@ -1132,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn schema2_config_migrates_to_4_preserving_user_data() {
+    fn schema2_config_migrates_to_5_preserving_user_data() {
         // A v0.1 (schema 2) config: changed language, one custom site,
         // no translation fields at all.
         let json = r#"{
@@ -1150,10 +1201,11 @@ mod tests {
         }"#;
         let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
         cfg.normalize();
-        assert_eq!(cfg.schema_version, 4);
+        assert_eq!(cfg.schema_version, 5);
         // User settings and custom site preserved untouched.
         assert_eq!(cfg.languages, vec!["fa"]);
-        assert_eq!(cfg.enabled_providers, vec!["gestdown"]);
+        // Schema-5 migration appends the new default providers once.
+        assert_eq!(cfg.enabled_providers, vec!["gestdown", "subdl", "subf2m"]);
         assert_eq!(cfg.rename_policy, RenamePolicy::Online);
         assert_eq!(cfg.sites.len(), 2);
         assert_eq!(cfg.sites[0].name, "My Custom Site");
@@ -1196,7 +1248,7 @@ mod tests {
         assert_eq!(cfg.encoding_low_confidence_threshold, 60);
         assert_eq!(cfg.encoding_output_mode, "in_place_backup");
         // Migration is idempotent: a second normalize adds nothing, and
-        // deleting SubSource at schema 4 is respected.
+        // deleting SubSource after migration is respected.
         cfg.normalize();
         assert_eq!(cfg.sites.len(), 2);
         cfg.sites.retain(|s| s.name != "SubSource");
@@ -1205,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn schema3_config_migrates_to_4_preserving_sites_and_settings() {
+    fn schema3_config_migrates_to_5_preserving_sites_and_settings() {
         // A v0.2 (schema 3) config with the legacy UTF-8 conversion
         // switched OFF and a customised site list.
         let json = r#"{
@@ -1225,7 +1277,7 @@ mod tests {
         }"#;
         let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
         cfg.normalize();
-        assert_eq!(cfg.schema_version, 4);
+        assert_eq!(cfg.schema_version, 5);
         // Everything the user had is preserved; no site is appended
         // (SubSource seeding was a schema-3 step, already done).
         assert_eq!(cfg.languages, vec!["fa", "en"]);
@@ -1242,12 +1294,12 @@ mod tests {
         assert!(cfg.encoding_backup);
         assert_eq!(cfg.encoding_low_confidence_threshold, 60);
         assert_eq!(cfg.encoding_output_mode, "in_place_backup");
-        // Idempotent, and a schema-4 opt-in is not overwritten by the
+        // Idempotent, and a post-migration opt-in is not overwritten by the
         // legacy flag on later loads.
         cfg.encoding_auto_convert_downloads = true;
         cfg.normalize();
         assert!(cfg.encoding_auto_convert_downloads);
-        assert_eq!(cfg.schema_version, 4);
+        assert_eq!(cfg.schema_version, 5);
 
         // Legacy opt-in likewise carries over.
         let json_on = json.replace("\"convert_to_utf8\": false", "\"convert_to_utf8\": true");
@@ -1257,13 +1309,83 @@ mod tests {
     }
 
     #[test]
+    fn schema4_config_migrates_to_5_with_proxy_and_subdl_defaults() {
+        // A v0.3 (schema 4) config: no proxy, no SubDL key.
+        let json = r#"{
+            "schema_version": 4,
+            "languages": ["fa"],
+            "enabled_providers": ["gestdown", "thesubdb"],
+            "encoding_target": "windows-1256",
+            "encoding_auto_convert_downloads": false,
+            "sites_initialized": true,
+            "sites": [{
+                "name": "My Custom Site",
+                "enabled": true,
+                "base_url": "https://example.com",
+                "search_url_template": "https://example.com/s?q={query}"
+            }]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.schema_version, 5);
+        // Everything preserved, including the encoding opt-out (the
+        // schema-4 value must not be re-derived from the legacy flag).
+        assert_eq!(cfg.languages, vec!["fa"]);
+        assert_eq!(cfg.encoding_target, "windows-1256");
+        assert!(!cfg.encoding_auto_convert_downloads);
+        assert_eq!(cfg.sites.len(), 1);
+        // New fields take safe defaults: direct connections, no key.
+        assert_eq!(cfg.proxy, ProxyConfig::default());
+        assert_eq!(cfg.proxy.mode, ProxyMode::None);
+        assert_eq!(cfg.proxy.no_proxy, proxy::DEFAULT_NO_PROXY);
+        assert_eq!(
+            cfg.proxy.connect_timeout_secs,
+            proxy::DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(cfg.subdl_api_key, "");
+        // SubDL + Subf2m join the default search list at migration.
+        assert_eq!(
+            cfg.enabled_providers,
+            vec!["gestdown", "thesubdb", "subdl", "subf2m"]
+        );
+        // Removing them after migration is respected (schema is 5 now).
+        cfg.enabled_providers
+            .retain(|p| p != "subdl" && p != "subf2m");
+        cfg.normalize();
+        assert_eq!(cfg.enabled_providers, vec!["gestdown", "thesubdb"]);
+        // Idempotent; a configured proxy survives later loads untouched.
+        cfg.proxy = ProxyConfig::parse_url("http://proxy.local:3128").unwrap();
+        cfg.subdl_api_key = "k".into();
+        cfg.normalize();
+        assert_eq!(cfg.schema_version, 5);
+        assert_eq!(cfg.proxy.host, "proxy.local");
+        assert_eq!(cfg.proxy.port, 3128);
+        assert_eq!(cfg.subdl_api_key, "k");
+        // Hand-edited zero connect timeout is repaired, not fatal.
+        cfg.proxy.connect_timeout_secs = 0;
+        cfg.normalize();
+        assert_eq!(
+            cfg.proxy.connect_timeout_secs,
+            proxy::DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+    }
+
+    #[test]
     fn builtin_sites_include_disabled_subsource() {
         let sites = builtin_sites();
         let sub = sites.iter().find(|s| s.name == "SubSource").unwrap();
         assert!(!sub.enabled && !sub.verified && sub.builtin);
         assert_eq!(sub.base_url, "https://subsource.net");
         assert!(sub.notes.contains("UNVERIFIED"));
-        assert_eq!(AppConfig::default().schema_version, 4);
+        assert_eq!(AppConfig::default().schema_version, 5);
+        // Default search list includes SubDL (API) + Subf2m; the SubDL
+        // scraper site definition stays disabled (no double search).
+        let default = AppConfig::default();
+        assert!(default.provider_enabled("subdl"));
+        assert!(default.provider_enabled("subf2m"));
+        let subdl_site = sites.iter().find(|s| s.name == "SubDL").unwrap();
+        assert!(!subdl_site.enabled);
+        assert!(subdl_site.notes.contains("API provider"));
     }
 
     #[test]
@@ -1283,10 +1405,12 @@ mod tests {
         cfg.encoding_backup = false;
         cfg.encoding_low_confidence_threshold = 75;
         cfg.encoding_output_mode = "suffix".into();
+        cfg.proxy = ProxyConfig::parse_url("socks5h://alice:secret@127.0.0.1:9050").unwrap();
+        cfg.subdl_api_key = "subdl-test-key".into();
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();
         assert_eq!(loaded.languages, vec!["fa"]);
-        assert_eq!(loaded.schema_version, 4);
+        assert_eq!(loaded.schema_version, 5);
         assert_eq!(loaded.translation_provider, "libretranslate");
         assert_eq!(
             loaded.glossary,
@@ -1299,6 +1423,9 @@ mod tests {
         assert!(!loaded.encoding_backup);
         assert_eq!(loaded.encoding_low_confidence_threshold, 75);
         assert_eq!(loaded.encoding_output_mode, "suffix");
+        assert_eq!(loaded.proxy, cfg.proxy);
+        assert_eq!(loaded.proxy.mode, ProxyMode::Manual);
+        assert_eq!(loaded.subdl_api_key, "subdl-test-key");
         assert_eq!(loaded.rename_policy, RenamePolicy::Online);
         assert_eq!(loaded.overwrite_policy, OverwritePolicy::Sol);
         #[cfg(unix)]

@@ -7,6 +7,7 @@ description = "SubDownloader-RS provider: thesubdb"
 
 [dependencies]
 sd-core = { path = "../sd-core" }
+sd-net = { path = "../sd-net" }
 sd-providers = { path = "../sd-providers" }
 serde.workspace = true
 serde_json.workspace = true

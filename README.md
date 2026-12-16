@@ -5,8 +5,9 @@ A modular Rust port of [SubDownloader](https://subdownloader.net/) for
 files by fast file hashing, recursive folder search, 60+ languages, GUI +
 CLI in a single binary — plus a subtitle editor, free online
 translation/conversion, the full Time Adjuster toolset (sync,
-join/split, repair), and a CP-Converter-style encoding converter with
-automatic detection (default target UTF-8).
+join/split, repair), a CP-Converter-style encoding converter with
+automatic detection (default target UTF-8), SubDL + Subf2m providers,
+and a full proxy layer (HTTP/HTTPS/SOCKS4/4a/5/5h) for all traffic.
 
 The original (Python/Qt, GPL-3.0) talked to OpenSubtitles over XML-RPC,
 which was shut down on 2023-12-31. This port keeps the original's workflow
@@ -14,14 +15,18 @@ and CLI flags, but uses today's services:
 
 **Scraper sites are primary** (the OpenSubtitles API needs a paid/VIP
 account for useful quota): a generic, data-driven scraper searches public
-subtitle websites you configure. API providers are optional extras.
+subtitle websites you configure. Since **v0.4**, SubDL (official API,
+free key) and Subf2m (keyless, plentiful Persian) are in the default
+search list alongside TheSubDB and Gestdown.
 
-| Provider | Key needed | Search by | Upload |
-|---|---|---|---|
-| **Website scrapers** (`sd-scraper`, user-configured sites) | No | Whatever the site's search URL supports: query/title/year/season/episode/IMDb/hash/language | ✗ |
-| TheSubDB | No | MD5 hash (frame-synced) | ✓ |
-| Gestdown (Addic7ed mirror) | No | TV show title + season/episode | ✗ |
-| OpenSubtitles REST API (optional, off by default) | **Your own API key** | moviehash, IMDb id, title/year, season/episode | ✗ (no REST upload endpoint exists) |
+| Provider | Default | Key needed | Search by | Upload |
+|---|---|---|---|---|
+| **SubDL** (`sd-provider-subdl`, official API) | ✓ on | **Free API key** (below) | Title/year or IMDb id, season/episode, language | ✗ |
+| **Subf2m** (`sd-provider-subf2m`, subf2m.co) | ✓ on | No | Title (+ season for TV), language; Persian plentiful | ✗ |
+| TheSubDB | ✓ on | No | MD5 hash (frame-synced) | ✓ |
+| Gestdown (Addic7ed mirror) | ✓ on | No | TV show title + season/episode | ✗ |
+| **Website scrapers** (`sd-scraper`, user-configured sites) | per site | No | Whatever the site's search URL supports: query/title/year/season/episode/IMDb/hash/language | ✗ |
+| OpenSubtitles REST API (optional) | off | **Your own API key** | moviehash, IMDb id, title/year, season/episode | ✗ (no REST upload endpoint exists) |
 
 All candidates from all enabled providers/sites appear in **one list per
 video**, scored by **release match** (see below); select one (or several)
@@ -33,6 +38,128 @@ with score and match reasons; optionally auto-downloads (Settings →
 General). If a preferred language is missing but a strong candidate exists
 in another language, **Download + Translate** fetches it and opens the
 translator preloaded. CLI: `--find-best`.
+
+## What's new in v0.4 — SubDL, Subf2m and proxy
+
+### SubDL (default provider, free API key)
+
+SubDL is searched through its **official API** and is **enabled by
+default**. It needs a free API key:
+
+1. Create/log in to an account at [subdl.com](https://subdl.com).
+2. Go to your account → **API** and copy the key.
+3. Paste it in **Settings → Providers → SubDL API key** (masked, with a
+   Show toggle and a **Test key** button), or pass `--subdl-api-key
+   <KEY>`, or set the `SUBDL_API_KEY` environment variable (precedence:
+   flag > environment > config file).
+
+Free-tier limits: **2,000 searches + 50 downloads/day**. Without a key,
+SubDL reports one clear line per search ("needs a free API key …") and
+every other provider still searches normally — nothing else breaks.
+Season packs from SubDL are flagged with a **[season pack]** badge in the
+candidate list (GUI and CLI); downloading one extracts the wanted
+episode from the archive. The key is never written into candidate URLs
+or logs.
+
+*Scraper fallback:* the built-in **SubDL web-scraper site definition**
+(Settings → Sites) is kept only as a fallback and stays **disabled by
+default**, so SubDL is never searched twice. Enable it manually only if
+you prefer the website over the API (it was bot-blocked from the build
+machine, like the other built-ins, and is labelled unverified).
+
+*Honesty note:* parsing is fixture-tested against the documented API
+shape and the keyless error path was checked live (HTTP 403), but a live
+search/download with a real key is **unverified** — no key was available
+on the build machine. Use **Test key** after pasting yours.
+
+### Subf2m (default provider, no key, Persian)
+
+[subf2m.co](https://subf2m.co) public pages are searched directly —
+**no key needed**, enabled by default, ~1 request/second. Persian
+(Farsi) coverage is plentiful. Live-verified 2026-12-16 from the build
+machine: *Hannibal* season 1 (99 Farsi/Persian entries; S01E01 Persian
+zip downloaded) and *Dune* (2021) (35 Farsi/Persian entries). TV
+candidates are filtered to the wanted episode; full-season packs
+covering it are kept and shown with a **[season pack]** badge.
+
+### Proxy (Settings → Network)
+
+All network traffic — providers, scraper sites, translation, update
+check — goes through one client factory (`sd-net`), so the proxy
+settings apply everywhere with no exceptions.
+
+**Modes:** **None (direct)** ignores environment/system settings;
+**System (env + OS proxy)** uses `HTTP_PROXY` / `HTTPS_PROXY` /
+`ALL_PROXY` / `NO_PROXY` plus the Windows/macOS system proxy; **Manual**
+uses the form below. You can also paste a whole proxy URL
+(`socks5h://user:pass@host:1080`) and press **Apply URL**.
+
+| Type | Username/password | DNS |
+|---|---|---|
+| HTTP | ✓ | Target hostname is sent to the proxy |
+| HTTPS (TLS to the proxy) | ✓ | Target hostname is sent to the proxy |
+| SOCKS4 | userid only (no password in the protocol; the field is disabled) | Resolved locally |
+| SOCKS4a | userid only | **Remote** — proxy resolves hostnames |
+| SOCKS5 | ✓ | Resolved locally |
+| SOCKS5h | ✓ | **Remote** — proxy resolves hostnames (no local DNS leak) |
+
+The **Remote DNS** toggle in the form switches SOCKS4 ↔ SOCKS4a and
+SOCKS5 ↔ SOCKS5h. Other fields: host, port, username, password
+(masked, Show toggle), **bypass / no-proxy list** (comma-separated;
+default `localhost,127.0.0.1` keeps loopback direct) and connect
+timeout. Validation errors are shown inline as you type.
+
+**Test proxy** (Settings → Network) tests the values currently in the
+form — before saving — against `https://api.ipify.org?format=json`,
+falling back to `https://api64.ipify.org?format=json` and
+`https://ifconfig.me/ip` when the tunnel works but an endpoint is
+blocked, and reports latency + exit IP + which endpoint answered.
+Failures are diagnosed in plain language (v0.4.1): an HTTP setting on a
+SOCKS5 port (`tunnel error: unexpected end of file`) says the port may
+be SOCKS5; connection refused says nothing is listening; SOCKS5 reply
+codes (general failure / host unreachable / connection refused
+upstream) point at the proxy app's upstream; the raw error stays as a
+detail line. **Detect type** probes the entered host/port (credential-
+free SOCKS5 greeting, HTTP CONNECT, SOCKS4 request), reports what the
+port actually speaks, and sets the type for you. `localhost` is probed
+as both 127.0.0.1 and ::1 and a manual `localhost` proxy is treated as
+127.0.0.1, because on Windows `localhost` may resolve to ::1 first
+while local proxy apps listen IPv4-only. To separate an app problem
+from a proxy-app problem, verify outside the app:
+
+```bat
+curl.exe --proxy socks5h://127.0.0.1:9080 https://api.ipify.org
+```
+
+(adjust type/port). If curl fails too, the proxy app or its upstream is
+the problem, not this app. The status bar always shows
+the current route: `Direct`, `Proxy: system`, or
+`Proxy: socks5 127.0.0.1:1080`. Changes take effect on the next
+search/download **without a restart**; press **Save settings** to
+persist them.
+
+**Fail-closed:** a manual proxy that is invalid or unreachable makes
+requests fail with a clear error — there is **no silent fallback** to a
+direct connection. The proxy password is stored in the local config
+file (like the API keys; owner-only permissions on Unix), masked in the
+GUI and never logged.
+
+CLI equivalents (this run only, never saved):
+
+```sh
+subdownloader --proxy socks5h://127.0.0.1:1080 --proxy-test
+# Proxy test OK (socks5h://127.0.0.1:1080): 123 ms, exit IP 203.0.113.7, answered by https://api.ipify.org?format=json
+subdownloader --proxy-detect localhost:9080   # what does this port speak?
+subdownloader -c --proxy http://user:pass@proxy.example.com:3128 -V ~/Movies -l fa
+subdownloader -c --proxy none -V ~/Movies        # force direct, ignore Settings
+subdownloader --proxy-test                       # test the configured proxy
+subdownloader -c --subdl-api-key <KEY> --provider subdl -V Movie.2024.mkv -l fa
+SUBDL_API_KEY=<KEY> subdownloader -c -V Movie.2024.mkv -l fa
+```
+
+`--proxy` accepts every scheme above (with `user:pass@`), plus `none`
+and `system`; a malformed URL is rejected immediately with the reason.
+`--proxy-test` exits nonzero when the test fails.
 
 ### Release-match scoring
 
@@ -53,7 +180,8 @@ language/provider/downloads.
 ### Scraper sites: built-ins, custom sites, limits
 
 Built-in definitions (OpenSubtitles.org web, Podnapisi, YIFY Subtitles,
-SubDL) ship **disabled and labelled unverified**: checked 2026-12-15,
+SubDL web — the fallback for the SubDL API provider above) ship
+**disabled and labelled unverified**: checked 2026-12-15,
 every one bot-blocked the build machine (bot-check/Cloudflare/JS shell),
 so their parsers are fixture-tested only. Enable a site in the GUI
 **Settings → Sites** and run **Test search** from your own connection; adjust
@@ -103,7 +231,9 @@ Top menu bar: **File / Tools / Settings / Help**, with pages Main,
 Settings, Translate/Convert, Subtitle Editor and Encoding Converter. All custom-site
 management lives in **Settings → Sites** (the old Sites tab is gone);
 Settings also holds General (languages, rename/overwrite, UI language
-English/فارسی, stamp line, short-line threshold), Providers,
+English/فارسی, stamp line, short-line threshold), Providers (SubDL /
+Subf2m / TheSubDB / Gestdown / OpenSubtitles toggles + API keys),
+Network (proxy mode/type/host/port/auth/bypass/timeout + Test proxy),
 Translation, Encoding, and About/limits (including a manual **Check for updates**
 against GitHub releases — report only, never auto-downloads).
 
@@ -207,13 +337,16 @@ subdownloader --convert Movie.srt --to-format vtt --to-encoding utf-8
 1. Run `subdownloader` — the GUI opens. Drag & drop video files or a
    folder, tick languages (English + Persian are pre-selected), press
    **Search**, then **Download Best**.
-2. Enable a scraper site in the **Settings → Sites** (built-ins are
-   unverified — Test search first) or add your own site by search-URL
-   template. TheSubDB and Gestdown work with no key at all.
-   OpenSubtitles REST API is optional/off by default; if you have your
-   own API key ([opensubtitles.com](https://www.opensubtitles.com) →
-   **Consumers**), paste it in Settings (or set
-   `OPENSUBTITLES_API_KEY`) and enable the provider.
+2. Subf2m, TheSubDB and Gestdown work with no key at all. For SubDL,
+   paste a free API key in **Settings → Providers** (subdl.com →
+   account → API) and press **Test key**. Optionally enable a scraper
+   site in **Settings → Sites** (built-ins are unverified — Test search
+   first) or add your own site by search-URL template. OpenSubtitles
+   REST API is optional/off by default; if you have your own API key
+   ([opensubtitles.com](https://www.opensubtitles.com) → **Consumers**),
+   paste it in Settings (or set `OPENSUBTITLES_API_KEY`) and enable the
+   provider. Behind a proxy? Set it in **Settings → Network** and press
+   **Test proxy**.
 3. Optionally add your OpenSubtitles username/password in Settings for a
    higher download quota. The password is kept in memory only and is
    **never saved to disk**.
@@ -234,15 +367,18 @@ subdownloader -c -i -V Movie.2024.mkv -l en      # interactive pick
 subdownloader -c --dry-run --provider thesubdb -V ~/Movies
 subdownloader -c --hash -V Movie.2024.mkv        # print moviehash + TheSubDB hash
 subdownloader -c -U -V Movie.mkv --subtitle Movie.en.srt -l en   # upload (TheSubDB)
+subdownloader --proxy socks5h://127.0.0.1:1080 --proxy-test     # latency + exit IP
 subdownloader --help
 ```
 
 Original flags: `-g/--gui -c/--cli -D/--download -U/--upload -L/--list
 -V/--video -l/--lang -i/--interactive --rename-online --rename-video
 --rename-lang --rename-uploader --sol --los -u/--user -p/--pass -q -d`.
-Added: `--provider` (repeatable, or `none`), `--api-key`,
-`--recursive/--no-recursive`, `--best`, `--dry-run`, `--hash`,
-`--subtitle`, `--convert-utf8/--no-convert-utf8`.
+Added: `--provider` (repeatable: `subdl`, `subf2m`, `thesubdb`,
+`gestdown`, `opensubtitles`, or `none`), `--api-key`,
+`--subdl-api-key` (or `SUBDL_API_KEY`), `--proxy <url|none|system>`,
+`--proxy-test`, `--proxy-detect <host:port>`, `--recursive/--no-recursive`, `--best`, `--dry-run`,
+`--hash`, `--subtitle`, `--convert-utf8/--no-convert-utf8`.
 
 - `--sol` = Server Over Local (overwrite existing subtitles),
   `--los` = Local Over Server (keep existing, default).
@@ -252,22 +388,26 @@ Added: `--provider` (repeatable, or `none`), `--api-key`,
 
 ## Architecture — truly modular
 
-A Cargo workspace; every crate is independently testable and has one job:
+A Cargo workspace of **19 crates**; every crate is independently
+testable and has one job:
 
 | Crate | Responsibility | Depends on |
 |---|---|---|
-| `sd-core` | Types: `VideoFile`, `SubtitleCandidate`, 60+ language table with per-provider codes/names, rename/overwrite policies, scoring, config persistence, errors. No network/GUI. | serde, directories |
+| `sd-core` | Types: `VideoFile`, `SubtitleCandidate` (incl. `season_pack`), 60+ language table with per-provider codes/names, rename/overwrite policies, scoring, config persistence (schema v5: proxy + SubDL key), proxy config types/URL parsing/validation, errors. No network/GUI. | serde, directories |
+| `sd-net` | The one HTTP client factory: builds every client honouring the proxy settings (none/system/manual, HTTP/HTTPS/SOCKS4/4a/5/5h, auth, bypass list, connect timeout, SOCKS4-userid forwarder), fail-closed; proxy test with endpoint fallback, type auto-detection probe, diagnostic error hints | sd-core, reqwest |
 | `sd-hash` | OpenSubtitles moviehash + TheSubDB MD5 hash | sd-core |
 | `sd-scan` | Recursive video discovery, existing-subtitle pairing, filename parsing (title/year/SxxExx/1x02), `.nfo` IMDb extraction | sd-core |
 | `sd-providers` | `SubtitleProvider` trait (capabilities: search/download/upload/needs-api-key/tv-only/hash-based), `SearchQuery`, `ProviderRegistry` | sd-core |
-| `sd-provider-opensubtitles` | OpenSubtitles REST provider | sd-core, sd-providers, reqwest |
-| `sd-provider-thesubdb` | TheSubDB provider (search/download/upload) | sd-core, sd-providers, reqwest |
-| `sd-provider-gestdown` | Gestdown/Addic7ed TV provider | sd-core, sd-providers, reqwest |
+| `sd-provider-opensubtitles` | OpenSubtitles REST provider | sd-core, sd-providers, sd-net |
+| `sd-provider-thesubdb` | TheSubDB provider (search/download/upload) | sd-core, sd-providers, sd-net |
+| `sd-provider-gestdown` | Gestdown/Addic7ed TV provider | sd-core, sd-providers, sd-net |
+| `sd-provider-subdl` | SubDL official-API provider (free key, season packs, key test) | sd-core, sd-providers, sd-net |
+| `sd-provider-subf2m` | Subf2m keyless provider (public pages, Persian, season packs) | sd-core, sd-providers, sd-net |
 | `sd-release` | Release-name tag parsing + match scoring with explanations | sd-core |
-| `sd-scraper` | Generic data-driven site scraper (selectors/regex/zero-config), rate-limited, public pages only | sd-core, sd-providers, scraper, regex |
+| `sd-scraper` | Generic data-driven site scraper (selectors/regex/zero-config), rate-limited, public pages only | sd-core, sd-providers, sd-net, scraper, regex |
 | `sd-encoding` | Encoding detection (BOM/UTF-8/chardetng/script scoring, confidence + alternatives), mojibake repair, any→any conversion, codepage list | encoding_rs, chardetng |
 | `sd-subtitle` | Subtitle cue model: parse/write 11 formats, conversion, shift/scale/fps, sync (one/two/piecewise), join/split, FTP-damage repair, short-line scan/fix, sort, stamp, validation, editor model with undo/redo | sd-encoding, encoding_rs, regex |
-| `sd-translate` | Free online translation: MyMemory + LibreTranslate providers, tag masking, chunking, disk cache, glossary, cancel/partial results | sd-core, sd-subtitle, reqwest |
+| `sd-translate` | Free online translation: MyMemory + LibreTranslate providers, tag masking, chunking, disk cache, glossary, cancel/partial results | sd-core, sd-subtitle, sd-net |
 | `sd-engine` | Orchestration: scan → hash → search all providers → merge/dedupe/score → download best/selected → zip/gz extraction → UTF-8 conversion → atomic write; progress events | all of the above |
 | `sd-cli` | Original-compatible CLI | sd-engine … |
 | `sd-gui` | egui GUI (background threads + channels, status bar, log) | sd-engine …, eframe, rfd |
@@ -284,8 +424,10 @@ Write a provider crate only for a real API/protocol:
 2. Add it to the workspace `members` and to `sd-engine`'s dependencies.
 3. Register it with **one line** in `sd_engine::default_registry`.
 
-Nothing else changes: GUI toggles, CLI `--provider`, scoring, merging,
-renaming and writing are all provider-agnostic.
+Nothing else changes: scoring, merging, renaming and writing are all
+provider-agnostic (add a GUI toggle + CLI help line so users can switch
+it, as was done for SubDL/Subf2m in v0.4). Build every HTTP client
+through `sd-net` so the proxy settings apply.
 
 ## Feature parity with the original
 
@@ -307,9 +449,14 @@ Stored per-OS via the `directories` crate
 (`~/.config/subdownloader-rs/config.json` on Linux,
 `%APPDATA%\SubDownloader-RS\config.json` on Windows,
 `~/Library/Application Support/SubDownloader-RS/config.json` on macOS).
-Scraper site definitions live there too (schema v4; older configs migrate automatically, preserving your sites and settings). The API key lives there (file chmod 600 on Unix) unless
-`OPENSUBTITLES_API_KEY` is set, which wins. Secrets are never logged;
-the OpenSubtitles password is session-only.
+Scraper site definitions live there too (schema v5 since v0.4 — proxy
+settings + SubDL API key; older configs migrate automatically,
+preserving your sites and settings, and `subdl` + `subf2m` are appended
+to the enabled providers once). API keys and the proxy password live
+there (file chmod 600 on Unix) unless `OPENSUBTITLES_API_KEY` /
+`SUBDL_API_KEY` are set, which win over the file (CLI flags win over
+both). Secrets are never logged or shown unmasked; the OpenSubtitles
+password is session-only.
 
 ## Building
 
