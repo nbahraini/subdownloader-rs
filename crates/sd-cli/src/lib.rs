@@ -18,6 +18,12 @@ pub enum Mode {
     Upload,
     List,
     Hash,
+    FindBest,
+    Translate,
+    Convert,
+    Join,
+    Split,
+    Info,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -43,6 +49,26 @@ pub struct CliArgs {
     pub sites: Vec<String>,
     pub list_sites: bool,
     pub convert_to_utf8: Option<bool>,
+    /// Subtitle file for --translate/--convert.
+    pub tool_file: Option<PathBuf>,
+    pub from_lang: Option<String>,
+    pub to_lang: Option<String>,
+    pub out_format: Option<String>,
+    pub out_path: Option<PathBuf>,
+    pub shift_ms: i64,
+    pub fps_from: Option<f64>,
+    pub fps_to: Option<f64>,
+    pub strip_tags: bool,
+    pub translate_email: Option<String>,
+    pub translate_endpoint: Option<String>,
+    pub join_files: Vec<PathBuf>,
+    pub split_at: Option<String>,
+    pub rezero: bool,
+    pub sort: bool,
+    pub fix_short_lines: bool,
+    pub sync_points: Vec<(usize, i64)>,
+    pub stamp: Option<String>,
+    pub repair: bool,
     pub help: bool,
     pub version: bool,
 }
@@ -88,6 +114,42 @@ ADDED FLAGS:
         --site <NAME>         Restrict scraping to this site (repeatable)
         --convert-utf8        Convert downloaded subtitles to UTF-8 (default)
         --no-convert-utf8     Keep original encoding
+        --find-best           Search and show only the best match per language
+                              (score, confidence, match reasons; no download)
+
+TRANSLATE / CONVERT (free online translation; text is sent to the service):
+        --translate <FILE>    Translate a subtitle file
+        --from <LANG>         Source language (default: config, en; 'auto'
+                              only with libretranslate)
+        --to <LANG>           Target language (default: config, fa)
+        --provider <ID>       mymemory (default) | libretranslate
+        --email <EMAIL>       MyMemory: your email raises free quota to
+                              50,000 chars/day (5,000 anonymous)
+        --endpoint <URL>      LibreTranslate instance URL (self-hosted ok)
+        --convert <FILE>      Convert format/timing without translating
+        --out-format <FMT>    srt | vtt | ass | sbv | sub | ttml
+        --to-format <FMT>     Same as --out-format
+        --out <PATH>          Output path (default: alongside input)
+        --shift-ms <N>        Shift all cues by N milliseconds (+/-)
+        --fps-from <FPS> --fps-to <FPS>
+                              Rescale timings between frame rates
+        --strip-tags          Remove formatting tags in output
+
+TIME ADJUSTER TOOLS:
+        --sync-one <CUE=TIME> One-point sync: cue N (1-based) should start at
+                              TIME (mm:ss.mmm), shift everything
+        --sync-two <CUE=TIME,CUE=TIME>
+                              Two-point linear sync (fixes drift); repeat
+                              --sync-one for multi-point piecewise sync
+        --sort                Sort cues by start time
+        --fix-short-lines     Extend too-short cues (reading-speed repair)
+        --repair              Repair FTP-binary-damaged text before parsing
+        --stamp <TEXT>        Insert a stamp line at the beginning
+        --join <FILE>...      Join subtitle files into one (--out, --out-format)
+        --split <FILE>        Split a subtitle file in two
+        --split-at <CUE|TIME> Split point: cue number or mm:ss.mmm
+        --rezero              Part 2 timings restart from zero
+        --info <FILE>         Subtitle or video file information
     -h, --help                This help
         --version             Version
 
@@ -96,9 +158,17 @@ EXAMPLES:
     subdownloader --cli --list -V \"Show.S01E02.mkv\" -l fa
     subdownloader -c --dry-run --provider thesubdb -V ~/Movies
     subdownloader -c -U -V Movie.mkv --subtitle Movie.en.srt -l en
+    subdownloader --find-best -V Show.S01E02.1080p.WEB-DL-GRP.mkv -l fa,en
+    subdownloader --translate Movie.en.srt --from en --to fa
+    subdownloader --translate Movie.en.srt --to fa --provider libretranslate
+    subdownloader --convert Movie.srt --to-format vtt --shift-ms 500
+    subdownloader --convert Movie.srt --sync-two 1=00:01:02.500,900=01:32:10.000 --out Movie.synced.srt
+    subdownloader --join CD1.srt CD2.srt --out Movie.srt
+    subdownloader --split Movie.srt --split-at 00:45:00 --rezero
+    subdownloader --info Movie.mkv
 
 Scraper sites (public pages) are primary; built-in definitions ship
-disabled/unverified until you enable + test them (GUI Sites tab).
+disabled/unverified until you enable + test them (GUI Settings > Sites).
 OpenSubtitles REST API is optional and needs your own free API key:
 opensubtitles.com -> Consumers. TheSubDB and Gestdown need no key.
 Upload works via TheSubDB only (OpenSubtitles has no REST upload).
@@ -129,6 +199,55 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 "--video" => out.videos.push(PathBuf::from(value)),
                 "--subtitle" => out.subtitle = Some(PathBuf::from(value)),
                 "--site" => out.sites.push(value.to_string()),
+                "--translate" => {
+                    out.mode = Mode::Translate;
+                    out.tool_file = Some(PathBuf::from(value));
+                }
+                "--convert" => {
+                    out.mode = Mode::Convert;
+                    out.tool_file = Some(PathBuf::from(value));
+                }
+                "--from" => out.from_lang = Some(value.to_ascii_lowercase()),
+                "--to" => out.to_lang = Some(value.to_ascii_lowercase()),
+                "--out-format" | "--to-format" => out.out_format = Some(value.to_ascii_lowercase()),
+                "--out" => out.out_path = Some(PathBuf::from(value)),
+                "--shift-ms" => {
+                    out.shift_ms = value
+                        .parse()
+                        .map_err(|_| "--shift-ms needs a number".to_string())?
+                }
+                "--fps-from" => {
+                    out.fps_from = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "--fps-from needs a number".to_string())?,
+                    )
+                }
+                "--fps-to" => {
+                    out.fps_to = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "--fps-to needs a number".to_string())?,
+                    )
+                }
+                "--email" => out.translate_email = Some(value.to_string()),
+                "--endpoint" => out.translate_endpoint = Some(value.to_string()),
+                "--split" => {
+                    out.mode = Mode::Split;
+                    out.tool_file = Some(PathBuf::from(value));
+                }
+                "--split-at" => out.split_at = Some(value.to_string()),
+                "--info" => {
+                    out.mode = Mode::Info;
+                    out.tool_file = Some(PathBuf::from(value));
+                }
+                "--stamp" => out.stamp = Some(value.to_string()),
+                "--sync-one" => out.sync_points.push(parse_sync_point(value)?),
+                "--sync-two" => {
+                    for part in value.split(',') {
+                        out.sync_points.push(parse_sync_point(part)?);
+                    }
+                }
                 other => return Err(format!("unknown option {other} (see --help)")),
             }
         } else {
@@ -186,6 +305,83 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 "-p" | "--pass" => out.password = Some(next(&mut i, "-p/--pass")?),
                 "--subtitle" => out.subtitle = Some(PathBuf::from(next(&mut i, "--subtitle")?)),
                 "--list-sites" => out.list_sites = true,
+                "--find-best" => out.mode = Mode::FindBest,
+                "--translate" => {
+                    out.mode = Mode::Translate;
+                    out.tool_file = Some(PathBuf::from(next(&mut i, "--translate")?));
+                }
+                "--convert" => {
+                    out.mode = Mode::Convert;
+                    out.tool_file = Some(PathBuf::from(next(&mut i, "--convert")?));
+                }
+                "--from" => out.from_lang = Some(next(&mut i, "--from")?.to_ascii_lowercase()),
+                "--to" => out.to_lang = Some(next(&mut i, "--to")?.to_ascii_lowercase()),
+                "--out-format" | "--to-format" => {
+                    out.out_format = Some(next(&mut i, "--out-format")?.to_ascii_lowercase())
+                }
+                "--out" => out.out_path = Some(PathBuf::from(next(&mut i, "--out")?)),
+                "--shift-ms" => {
+                    let v = next(&mut i, "--shift-ms")?;
+                    out.shift_ms = v
+                        .parse()
+                        .map_err(|_| "--shift-ms needs a number".to_string())?;
+                }
+                "--fps-from" => {
+                    let v = next(&mut i, "--fps-from")?;
+                    out.fps_from = Some(
+                        v.parse()
+                            .map_err(|_| "--fps-from needs a number".to_string())?,
+                    );
+                }
+                "--fps-to" => {
+                    let v = next(&mut i, "--fps-to")?;
+                    out.fps_to = Some(
+                        v.parse()
+                            .map_err(|_| "--fps-to needs a number".to_string())?,
+                    );
+                }
+                "--email" => out.translate_email = Some(next(&mut i, "--email")?),
+                "--endpoint" => out.translate_endpoint = Some(next(&mut i, "--endpoint")?),
+                "--strip-tags" => out.strip_tags = true,
+                "--sort" => out.sort = true,
+                "--fix-short-lines" => out.fix_short_lines = true,
+                "--repair" => out.repair = true,
+                "--rezero" => out.rezero = true,
+                "--stamp" => out.stamp = Some(next(&mut i, "--stamp")?),
+                "--sync-one" => {
+                    let v = next(&mut i, "--sync-one")?;
+                    out.sync_points.push(parse_sync_point(&v)?);
+                }
+                "--sync-two" => {
+                    let v = next(&mut i, "--sync-two")?;
+                    for part in v.split(',') {
+                        out.sync_points.push(parse_sync_point(part)?);
+                    }
+                }
+                "--join" => {
+                    out.mode = Mode::Join;
+                    let mut took = 0;
+                    while let Some(p) = args.get(i + 1) {
+                        if p.starts_with('-') && p.len() > 1 {
+                            break;
+                        }
+                        out.join_files.push(PathBuf::from(p));
+                        i += 1;
+                        took += 1;
+                    }
+                    if took < 2 {
+                        return Err("--join needs at least two subtitle files".into());
+                    }
+                }
+                "--split" => {
+                    out.mode = Mode::Split;
+                    out.tool_file = Some(PathBuf::from(next(&mut i, "--split")?));
+                }
+                "--split-at" => out.split_at = Some(next(&mut i, "--split-at")?),
+                "--info" => {
+                    out.mode = Mode::Info;
+                    out.tool_file = Some(PathBuf::from(next(&mut i, "--info")?));
+                }
                 "--site" => out.sites.push(next(&mut i, "--site")?),
                 other if other.starts_with('-') && other.len() > 1 => {
                     // Combined short flags like -cq or -cD.
@@ -305,8 +501,22 @@ pub fn run(args: CliArgs) -> i32 {
                 println!("      {}", site.notes);
             }
         }
-        println!("Enable/edit sites in the GUI Sites tab or the config file.");
+        println!("Enable/edit sites in the GUI Settings > Sites or the config file.");
         return 0;
+    }
+    if matches!(
+        args.mode,
+        Mode::Translate | Mode::Convert | Mode::Join | Mode::Split | Mode::Info
+    ) {
+        let mut config = AppConfig::load();
+        apply_to_config(&args, &mut config);
+        return match args.mode {
+            Mode::Translate => run_translate(&args, &config),
+            Mode::Convert => run_convert(&args, &config),
+            Mode::Join => run_join(&args, &config),
+            Mode::Split => run_split(&args, &config),
+            _ => run_info(&args, &config),
+        };
     }
     if args.videos.is_empty() {
         eprintln!("No video paths given. Use -V <paths...> or positional paths (see --help).");
@@ -334,6 +544,10 @@ pub fn run(args: CliArgs) -> i32 {
 
     match args.mode {
         Mode::Hash => run_hash(&args, &config),
+        Mode::FindBest => run_find_best(&args, &config, &registry, &progress),
+        Mode::Translate | Mode::Convert | Mode::Join | Mode::Split | Mode::Info => {
+            unreachable!("handled above")
+        }
         Mode::List => run_list(&args, &config, &registry, &progress),
         Mode::Upload => run_upload(&args, &config, &registry),
         Mode::Download => {
@@ -566,6 +780,524 @@ fn run_upload(
     }
 }
 
+fn tool_output_path(
+    args: &CliArgs,
+    input: &std::path::Path,
+    lang: Option<&str>,
+    format: sd_subtitle::SubFormat,
+) -> PathBuf {
+    if let Some(out) = &args.out_path {
+        return out.clone();
+    }
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitle".into());
+    // Drop an existing language suffix (Movie.en -> Movie) when adding one.
+    let stem = match lang {
+        Some(_) => match stem.rsplit_once('.') {
+            Some((base, suffix)) if sd_core::language_by_code(suffix).is_some() => base.to_string(),
+            _ => stem,
+        },
+        None => stem,
+    };
+    let name = match lang {
+        Some(l) => format!("{stem}.{l}.{}", format.extension()),
+        None => format!("{stem}.{}", format.extension()),
+    };
+    input.with_file_name(name)
+}
+
+fn parse_out_format(
+    args: &CliArgs,
+    input: &std::path::Path,
+) -> Result<sd_subtitle::SubFormat, String> {
+    match &args.out_format {
+        Some(f) => sd_subtitle::SubFormat::from_name(f)
+            .ok_or_else(|| format!("unknown format '{f}' (srt|vtt|ass|sbv|sub|ttml)")),
+        None => Ok(input
+            .extension()
+            .and_then(|e| sd_subtitle::SubFormat::from_extension(&e.to_string_lossy()))
+            .unwrap_or(sd_subtitle::SubFormat::Srt)),
+    }
+}
+
+fn run_convert(args: &CliArgs, _config: &AppConfig) -> i32 {
+    let Some(input) = &args.tool_file else {
+        eprintln!("--convert needs a subtitle file");
+        return 2;
+    };
+    let mut sub = if args.repair {
+        match std::fs::read(input) {
+            Ok(bytes) => {
+                let text = sd_subtitle::decode_bytes(&bytes);
+                let outcome = sd_subtitle::repair_damaged_text(&text);
+                for note in &outcome.notes {
+                    println!("repair: {note}");
+                }
+                match sd_subtitle::Subtitle::parse(outcome.text.as_bytes(), None) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("Cannot parse repaired {}: {e}", input.display());
+                        return 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Cannot read {}: {e}", input.display());
+                return 1;
+            }
+        }
+    } else {
+        match sd_subtitle::Subtitle::from_path(input) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Cannot read {}: {e}", input.display());
+                return 1;
+            }
+        }
+    };
+    if !args.sync_points.is_empty() {
+        let points: Vec<sd_subtitle::SyncPoint> = args
+            .sync_points
+            .iter()
+            .map(|(cue, ms)| sd_subtitle::SyncPoint {
+                cue_index: cue.saturating_sub(1),
+                correct_ms: *ms,
+            })
+            .collect();
+        let r = if points.len() == 1 {
+            sub.sync_one(points[0]);
+            Ok(())
+        } else if points.len() == 2 {
+            sub.sync_two(points[0], points[1])
+        } else {
+            sub.sync_piecewise(&points)
+        };
+        if let Err(e) = r {
+            eprintln!("Sync failed: {e}");
+            return 1;
+        }
+    }
+    if args.sort {
+        sub.sort_by_time();
+    }
+    if args.fix_short_lines {
+        let fixed = sub.fix_short_lines(_config.short_line_max_cps, 80);
+        println!("Extended {fixed} too-short cue(s)");
+    }
+    if args.shift_ms != 0 {
+        sub.shift_ms(args.shift_ms, None);
+    }
+    if let (Some(from), Some(to)) = (args.fps_from, args.fps_to) {
+        sub.fps_convert(from, to);
+    }
+    if args.strip_tags {
+        sub.strip_tags();
+    }
+    if let Some(stamp) = &args.stamp {
+        sub.apply_stamp(stamp, sd_subtitle::StampPosition::Beginning);
+    }
+    let format = match parse_out_format(args, input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let out = tool_output_path(args, input, None, format);
+    if out == *input {
+        eprintln!("Output would overwrite the input; pass --out <path> or a different --to-format");
+        return 2;
+    }
+    match sub.save_to(&out, format) {
+        Ok(()) => {
+            println!("Converted {} cue(s) -> {}", sub.cues.len(), out.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("Cannot write {}: {e}", out.display());
+            1
+        }
+    }
+}
+
+fn run_translate(args: &CliArgs, config: &AppConfig) -> i32 {
+    let Some(input) = &args.tool_file else {
+        eprintln!("--translate needs a subtitle file");
+        return 2;
+    };
+    let mut sub = match sd_subtitle::Subtitle::from_path(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Cannot read {}: {e}", input.display());
+            return 1;
+        }
+    };
+    let source = args
+        .from_lang
+        .clone()
+        .unwrap_or_else(|| config.translate_source.clone());
+    let target = args
+        .to_lang
+        .clone()
+        .unwrap_or_else(|| config.translate_target.clone());
+    let provider_id = args
+        .providers
+        .first()
+        .cloned()
+        .unwrap_or_else(|| config.translation_provider.clone());
+    let provider: Box<dyn sd_translate::TranslationProvider> = match provider_id.as_str() {
+        "mymemory" => Box::new(sd_translate::MyMemoryProvider::new(
+            args.translate_email
+                .clone()
+                .or_else(|| config.mymemory_email.clone()),
+        )),
+        "libretranslate" | "libre" => Box::new(sd_translate::LibreTranslateProvider::new(
+            args.translate_endpoint
+                .clone()
+                .unwrap_or_else(|| config.libretranslate_endpoint.clone()),
+            config.libretranslate_api_key.clone(),
+        )),
+        other => {
+            eprintln!("Unknown translation provider '{other}' (mymemory|libretranslate)");
+            return 2;
+        }
+    };
+    if source == "auto" && !provider.supports_auto() {
+        eprintln!(
+            "{} cannot auto-detect the source language; pass --from <lang>",
+            provider.name()
+        );
+        return 2;
+    }
+    let cache_dir =
+        AppConfig::config_path().and_then(|p| p.parent().map(|d| d.join("translation-cache")));
+    let opts = sd_translate::TranslateOptions {
+        cache_dir,
+        glossary: config.glossary.clone(),
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let texts: Vec<String> = sub.cues.iter().map(|c| c.text.clone()).collect();
+    println!(
+        "Translating {} cue(s) {source} -> {target} via {} (subtitle text is sent to that online service)…",
+        texts.len(), provider.name()
+    );
+    let quiet = args.quiet;
+    let mut last_pct = 0usize;
+    let result = sd_translate::translate_texts(
+        provider.as_ref(),
+        &texts,
+        &source,
+        &target,
+        &opts,
+        &mut |done, total| {
+            let pct = if total == 0 { 100 } else { done * 100 / total };
+            if !quiet && pct >= last_pct + 10 {
+                last_pct = pct;
+                println!("  {done}/{total} cues ({pct}%)");
+            }
+        },
+    );
+    let (translated, note) = match result {
+        Ok(outcome) => {
+            let note = format!(
+                "{} chars sent, {} cue(s) from cache",
+                outcome.chars_used, outcome.from_cache
+            );
+            (outcome.texts, note)
+        }
+        Err(failure) => {
+            eprintln!("Translation stopped: {}", failure.message);
+            let done = failure.partial.iter().filter(|p| p.is_some()).count();
+            if done == 0 {
+                return 1;
+            }
+            eprintln!("Keeping {done} translated cue(s); the rest stay in the source language. Re-run later to resume (cache).");
+            let texts: Vec<String> = failure
+                .partial
+                .into_iter()
+                .zip(texts.iter())
+                .map(|(p, orig)| p.unwrap_or_else(|| orig.clone()))
+                .collect();
+            (texts, format!("partial: {done} cue(s) translated"))
+        }
+    };
+    for (cue, text) in sub.cues.iter_mut().zip(translated) {
+        cue.text = text;
+    }
+    if args.shift_ms != 0 {
+        sub.shift_ms(args.shift_ms, None);
+    }
+    if args.strip_tags {
+        sub.strip_tags();
+    }
+    let format = match parse_out_format(args, input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let out = tool_output_path(args, input, Some(&target), format);
+    match sub.save_to(&out, format) {
+        Ok(()) => {
+            println!("Saved {} ({note})", out.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("Cannot write {}: {e}", out.display());
+            1
+        }
+    }
+}
+
+fn run_find_best(
+    args: &CliArgs,
+    config: &AppConfig,
+    registry: &sd_providers::ProviderRegistry,
+    progress: &(dyn Fn(sd_engine::ProgressEvent) + Send + Sync),
+) -> i32 {
+    let videos = sd_scan::scan_paths(&args.videos, config.recursive);
+    if videos.is_empty() {
+        eprintln!("No video files found.");
+        return 1;
+    }
+    let mut missing = 0;
+    for video in &videos {
+        let result = sd_engine::search_video(registry, config, video, &|e| progress(e));
+        println!("\n{}", video.file_name());
+        for err in &result.errors {
+            println!("  ! {err}");
+        }
+        let best = sd_engine::best_match(&result.candidates, &config.languages);
+        for lang in &config.languages {
+            match best
+                .iter()
+                .find(|(c, _)| c.language.eq_ignore_ascii_case(lang))
+            {
+                Some((c, confidence)) => println!(
+                    "  BEST [{lang}] {} — {} (score {:.0}) [{}] {}",
+                    confidence.label(),
+                    c.release,
+                    c.score,
+                    c.match_explanation,
+                    c.provider_id
+                ),
+                None => {
+                    missing += 1;
+                    println!("  BEST [{lang}] none found ({} candidate(s) in other languages — translate is an option)",
+                        result.candidates.len());
+                }
+            }
+        }
+    }
+    if missing > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Parse "mm:ss.mmm" / "hh:mm:ss,mmm" / plain seconds into milliseconds.
+pub fn parse_time_ms(s: &str) -> Option<i64> {
+    let s = s.trim().replace(',', ".");
+    if let Ok(secs) = s.parse::<f64>() {
+        return Some((secs * 1000.0).round() as i64);
+    }
+    let mut parts = s.split(':').collect::<Vec<_>>();
+    if parts.len() > 3 || parts.is_empty() {
+        return None;
+    }
+    while parts.len() < 3 {
+        parts.insert(0, "0");
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let sec: f64 = parts[2].parse().ok()?;
+    Some((((h * 3600 + m * 60) as f64 + sec) * 1000.0).round() as i64)
+}
+
+fn parse_sync_point(s: &str) -> Result<(usize, i64), String> {
+    let (cue, time) = s
+        .split_once('=')
+        .ok_or_else(|| format!("sync point '{s}' must look like CUE=mm:ss.mmm"))?;
+    let cue: usize = cue
+        .trim()
+        .parse()
+        .map_err(|_| format!("sync cue '{cue}' is not a number"))?;
+    if cue == 0 {
+        return Err("sync cue numbers start at 1".into());
+    }
+    let ms = parse_time_ms(time)
+        .ok_or_else(|| format!("sync time '{time}' must look like mm:ss.mmm"))?;
+    Ok((cue, ms))
+}
+
+fn run_join(args: &CliArgs, _config: &AppConfig) -> i32 {
+    let mut parts = Vec::new();
+    for path in &args.join_files {
+        match sd_subtitle::Subtitle::from_path(path) {
+            Ok(s) => parts.push((s, None)),
+            Err(e) => {
+                eprintln!("Cannot read {}: {e}", path.display());
+                return 1;
+            }
+        }
+    }
+    let joined = sd_subtitle::join_subtitles(&parts);
+    let first = &args.join_files[0];
+    let format = match parse_out_format(args, first) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let out = args
+        .out_path
+        .clone()
+        .unwrap_or_else(|| first.with_file_name(format!("joined.{}", format.extension())));
+    match joined.save_to(&out, format) {
+        Ok(()) => {
+            println!(
+                "Joined {} file(s), {} cue(s) -> {}",
+                parts.len(),
+                joined.cues.len(),
+                out.display()
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("Cannot write {}: {e}", out.display());
+            1
+        }
+    }
+}
+
+fn run_split(args: &CliArgs, _config: &AppConfig) -> i32 {
+    let Some(input) = &args.tool_file else {
+        eprintln!("--split needs a subtitle file");
+        return 2;
+    };
+    let Some(at) = &args.split_at else {
+        eprintln!("--split needs --split-at <cue number|mm:ss.mmm>");
+        return 2;
+    };
+    let sub = match sd_subtitle::Subtitle::from_path(input) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Cannot read {}: {e}", input.display());
+            return 1;
+        }
+    };
+    let at_cue = if let Ok(n) = at.parse::<usize>() {
+        n.saturating_sub(1)
+    } else if let Some(ms) = parse_time_ms(at) {
+        sub.cues
+            .iter()
+            .position(|c| c.start_ms >= ms)
+            .unwrap_or(sub.cues.len())
+    } else {
+        eprintln!("--split-at '{at}' is neither a cue number nor a time");
+        return 2;
+    };
+    if at_cue == 0 || at_cue >= sub.cues.len() {
+        eprintln!(
+            "Split point cue {} is outside 2..={}",
+            at_cue + 1,
+            sub.cues.len()
+        );
+        return 2;
+    }
+    let (part1, part2) = sd_subtitle::split_subtitle(&sub, at_cue, args.rezero);
+    let format = match parse_out_format(args, input) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "subtitle".into());
+    let out1 = input.with_file_name(format!("{stem}.part1.{}", format.extension()));
+    let out2 = input.with_file_name(format!("{stem}.part2.{}", format.extension()));
+    for (part, out) in [(&part1, &out1), (&part2, &out2)] {
+        if let Err(e) = part.save_to(out, format) {
+            eprintln!("Cannot write {}: {e}", out.display());
+            return 1;
+        }
+        println!("{} cue(s) -> {}", part.cues.len(), out.display());
+    }
+    0
+}
+
+fn run_info(args: &CliArgs, _config: &AppConfig) -> i32 {
+    let Some(input) = &args.tool_file else {
+        eprintln!("--info needs a file");
+        return 2;
+    };
+    let ext = input
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if sd_subtitle::SubFormat::from_extension(&ext).is_some() {
+        match sd_subtitle::Subtitle::from_path(input) {
+            Ok(sub) => {
+                let info = sub.info();
+                let fmt = sd_subtitle::SubFormat::from_extension(&ext).unwrap();
+                println!("{} ({})", input.display(), fmt.name());
+                println!(
+                    "  cues: {}  first: {}ms  last: {}ms  span: {}ms",
+                    info.cue_count, info.first_ms, info.last_ms, info.span_ms
+                );
+                println!(
+                    "  avg CPS: {:.1}  max CPS: {:.1}  empty: {}  overlaps: {}",
+                    info.avg_cps, info.max_cps, info.empty_cues, info.overlaps
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("Cannot parse {}: {e}", input.display());
+                1
+            }
+        }
+    } else {
+        let info = sd_engine::video_info(input);
+        println!("{}", info.path.display());
+        println!("  size: {} bytes", info.size_bytes);
+        println!(
+            "  moviehash: {}",
+            info.moviehash
+                .as_deref()
+                .unwrap_or("not available (file too small?)")
+        );
+        println!(
+            "  duration: {}",
+            info.duration_secs
+                .map(|d| format!("{d:.1}s"))
+                .unwrap_or_else(|| "not available".into())
+        );
+        println!(
+            "  fps: {}",
+            info.fps
+                .map(|f| format!("{f:.3}"))
+                .unwrap_or_else(|| "not available".into())
+        );
+        println!(
+            "  resolution: {}",
+            match (info.width, info.height) {
+                (Some(w), Some(h)) => format!("{w}x{h}"),
+                _ => "not available".into(),
+            }
+        );
+        println!("  info source: {}", info.source);
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +1353,61 @@ mod tests {
         assert!(a.list_sites && wants_cli(&a));
         let a = parse(&["-c", "--site", "Podnapisi", "--site=SubDL", "-V", "/x"]);
         assert_eq!(a.sites, vec!["Podnapisi", "SubDL"]);
+    }
+
+    #[test]
+    fn translate_convert_find_best_flags() {
+        let a = parse(&[
+            "--translate",
+            "Movie.en.srt",
+            "--from",
+            "en",
+            "--to=fa",
+            "--provider",
+            "libretranslate",
+        ]);
+        assert_eq!(a.mode, Mode::Translate);
+        assert_eq!(a.tool_file, Some(PathBuf::from("Movie.en.srt")));
+        assert_eq!(a.to_lang.as_deref(), Some("fa"));
+        assert!(wants_cli(&a));
+        let a = parse(&[
+            "--convert",
+            "Movie.srt",
+            "--to-format",
+            "vtt",
+            "--shift-ms",
+            "-500",
+            "--strip-tags",
+        ]);
+        assert_eq!(a.mode, Mode::Convert);
+        assert_eq!(a.shift_ms, -500);
+        assert!(a.strip_tags);
+        let a = parse(&["--find-best", "-V", "/movies"]);
+        assert_eq!(a.mode, Mode::FindBest);
+        assert!(parse_args(&["--shift-ms".into(), "abc".into()]).is_err());
+    }
+
+    #[test]
+    fn time_adjuster_flags() {
+        let a = parse(&[
+            "--convert",
+            "M.srt",
+            "--sync-two",
+            "1=00:01:02.500,900=01:32:10.000",
+            "--sort",
+            "--fix-short-lines",
+        ]);
+        assert_eq!(a.sync_points, vec![(1, 62_500), (900, 5_530_000)]);
+        assert!(a.sort && a.fix_short_lines);
+        let a = parse(&["--join", "CD1.srt", "CD2.srt", "--out", "M.srt"]);
+        assert_eq!(a.mode, Mode::Join);
+        assert_eq!(a.join_files.len(), 2);
+        let a = parse(&["--split", "M.srt", "--split-at", "00:45:00", "--rezero"]);
+        assert_eq!(a.mode, Mode::Split);
+        assert!(a.rezero);
+        assert_eq!(parse_time_ms("1:02:03,500"), Some(3_723_500));
+        assert_eq!(parse_time_ms("90.5"), Some(90_500));
+        assert!(parse_args(&["--join".into(), "only.srt".into()]).is_err());
     }
 
     #[test]

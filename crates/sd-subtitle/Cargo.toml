@@ -1,0 +1,11 @@
+[package]
+name = "sd-subtitle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Subtitle parsing, writing, editing and validation (SRT, WebVTT, ASS/SSA, SBV, MicroDVD, TTML)"
+
+[dependencies]
+encoding_rs.workspace = true
+regex.workspace = true
+serde.workspace = true

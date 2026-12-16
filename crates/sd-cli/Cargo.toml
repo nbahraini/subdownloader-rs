@@ -11,3 +11,5 @@ sd-hash = { path = "../sd-hash" }
 sd-scan = { path = "../sd-scan" }
 sd-providers = { path = "../sd-providers" }
 sd-engine = { path = "../sd-engine" }
+sd-subtitle = { path = "../sd-subtitle" }
+sd-translate = { path = "../sd-translate" }

@@ -10,6 +10,8 @@ members = [
     "crates/sd-provider-gestdown",
     "crates/sd-release",
     "crates/sd-scraper",
+    "crates/sd-subtitle",
+    "crates/sd-translate",
     "crates/sd-engine",
     "crates/sd-cli",
     "crates/sd-gui",
@@ -17,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

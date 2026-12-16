@@ -558,6 +558,30 @@ pub fn language_already_present(existing: &[PathBuf], language: &str) -> bool {
 
 // ------------------------------------------------------------ site scraping
 
+/// URL slug for a title, as subtitle sites use in paths:
+/// `"The Dark Knight"` -> `"the-dark-knight"`, `"Hannibal"` -> `"hannibal"`.
+/// Lowercases, maps every run of non-alphanumeric characters (spaces,
+/// apostrophes, punctuation) to a single `-`, and trims leading/trailing
+/// `-`. Non-ASCII letters are kept (lowercased) so non-English titles
+/// still slugify instead of vanishing.
+pub fn title_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_was_dash = true; // also trims leading dashes
+    for c in title.chars() {
+        if c.is_alphanumeric() {
+            slug.extend(c.to_lowercase());
+            last_was_dash = false;
+        } else if !last_was_dash {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
 /// A user-editable subtitle website definition for the generic scraper
 /// (`sd-scraper`). Stored in the config file; built-ins are seeded once
 /// and then belong to the user (edits are never overwritten on upgrade).
@@ -574,11 +598,19 @@ pub struct SiteDefinition {
     pub verified: bool,
     pub notes: String,
     pub base_url: String,
-    /// Placeholders: {query} {title} {year} {season} {episode} {imdb}
-    /// {hash} {lang} {lang3} {lang_name}. Values are URL-encoded.
+    /// Placeholders: {query} {title} {title_slug} {year} {season}
+    /// {episode} {imdb} {hash} {lang} {lang3} {lang_name}.
+    /// Values are URL-encoded ({title_slug} is already slug-safe).
     pub search_url_template: String,
     /// Optional alternative template used when a moviehash is known.
     pub hash_url_template: Option<String>,
+    /// Optional template preferred for TV queries (season/episode known),
+    /// e.g. `https://subsource.net/subtitles/{title_slug}/season-{season}`.
+    #[serde(default)]
+    pub tv_search_url_template: Option<String>,
+    /// Optional template preferred for movie queries.
+    #[serde(default)]
+    pub movie_search_url_template: Option<String>,
     /// Follow each result link to a detail page to find the download link.
     pub detail_step: bool,
     // CSS selectors (all optional; empty = zero-config auto-extraction).
@@ -612,6 +644,8 @@ impl Default for SiteDefinition {
             base_url: String::new(),
             search_url_template: String::new(),
             hash_url_template: None,
+            tv_search_url_template: None,
+            movie_search_url_template: None,
             detail_step: true,
             row_selector: String::new(),
             title_selector: String::new(),
@@ -638,6 +672,27 @@ impl SiteDefinition {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
         format!("site:{}", slug.trim_matches('-'))
+    }
+}
+
+/// The SubSource built-in (added in schema 3). Kept as its own function
+/// so the schema-2 -> 3 migration can append exactly this definition.
+pub fn subsource_site() -> SiteDefinition {
+    SiteDefinition {
+        name: "SubSource".into(),
+        enabled: false,
+        builtin: true,
+        verified: false,
+        notes: "UNVERIFIED: page loads but subtitle rows appear JS/API-driven (checked 2026-12-16); enable and Test search from your connection.".into(),
+        base_url: "https://subsource.net".into(),
+        search_url_template: "https://subsource.net/subtitles/{title_slug}/season-{season}".into(),
+        tv_search_url_template: Some(
+            "https://subsource.net/subtitles/{title_slug}/season-{season}".into(),
+        ),
+        // Movie URL pattern unverified, so no movie template yet.
+        movie_search_url_template: None,
+        detail_step: true,
+        ..Default::default()
     }
 }
 
@@ -707,17 +762,41 @@ pub fn builtin_sites() -> Vec<SiteDefinition> {
             detail_step: true,
             ..Default::default()
         },
+        subsource_site(),
     ]
 }
 
 // ------------------------------------------------------------------- config
+
+fn default_translation_provider() -> String {
+    "mymemory".to_string()
+}
+fn default_libretranslate_endpoint() -> String {
+    "https://libretranslate.de".to_string()
+}
+fn default_translate_source() -> String {
+    "en".to_string()
+}
+fn default_translate_target() -> String {
+    "fa".to_string()
+}
+fn default_stamp_position() -> String {
+    "beginning".to_string()
+}
+fn default_ui_language() -> String {
+    "en".to_string()
+}
+fn default_short_line_max_cps() -> f64 {
+    20.0
+}
 
 /// Persisted settings. The OpenSubtitles password is deliberately NOT here:
 /// it is session-only and never written to disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Config schema version (2 = scraper sites added).
+    /// Config schema version (2 = scraper sites added; 3 = translation
+    /// settings + SubSource built-in site).
     #[serde(default)]
     pub schema_version: u32,
     pub languages: Vec<String>,
@@ -734,6 +813,42 @@ pub struct AppConfig {
     pub sites: Vec<SiteDefinition>,
     #[serde(default)]
     pub sites_initialized: bool,
+    // --- translation (schema 3) ---
+    /// `"mymemory"` or `"libretranslate"`.
+    #[serde(default = "default_translation_provider")]
+    pub translation_provider: String,
+    /// Optional email for MyMemory's higher anonymous quota.
+    #[serde(default)]
+    pub mymemory_email: Option<String>,
+    #[serde(default = "default_libretranslate_endpoint")]
+    pub libretranslate_endpoint: String,
+    #[serde(default)]
+    pub libretranslate_api_key: Option<String>,
+    #[serde(default = "default_translate_source")]
+    pub translate_source: String,
+    #[serde(default = "default_translate_target")]
+    pub translate_target: String,
+    /// User glossary: (source term, preferred translation) pairs.
+    #[serde(default)]
+    pub glossary: Vec<(String, String)>,
+    /// Download the best match automatically after a search.
+    #[serde(default)]
+    pub auto_download_best: bool,
+    // --- subtitle editor / UI (schema 3, v0.2) ---
+    /// Stamp a credit line into saved subtitles.
+    #[serde(default)]
+    pub stamp_enabled: bool,
+    #[serde(default)]
+    pub stamp_text: String,
+    /// `"beginning"`, `"end"`, or `"both"`.
+    #[serde(default = "default_stamp_position")]
+    pub stamp_position: String,
+    #[serde(default = "default_ui_language")]
+    pub ui_language: String,
+    /// Reading-speed ceiling for the editor's short-line check
+    /// (characters per second).
+    #[serde(default = "default_short_line_max_cps")]
+    pub short_line_max_cps: f64,
     /// Runtime-only restriction from CLI --site (never persisted).
     #[serde(skip)]
     pub site_filter: Vec<String>,
@@ -753,9 +868,22 @@ impl Default for AppConfig {
             convert_to_utf8: true,
             recursive: true,
             hearing_impaired: false,
-            schema_version: 2,
+            schema_version: 3,
             sites: builtin_sites(),
             sites_initialized: true,
+            translation_provider: default_translation_provider(),
+            mymemory_email: None,
+            libretranslate_endpoint: default_libretranslate_endpoint(),
+            libretranslate_api_key: None,
+            translate_source: default_translate_source(),
+            translate_target: default_translate_target(),
+            glossary: Vec::new(),
+            auto_download_best: false,
+            stamp_enabled: false,
+            stamp_text: String::new(),
+            stamp_position: default_stamp_position(),
+            ui_language: default_ui_language(),
+            short_line_max_cps: default_short_line_max_cps(),
             site_filter: Vec::new(),
         }
     }
@@ -782,6 +910,10 @@ impl AppConfig {
     }
 
     /// Seed built-in sites exactly once; user edits/deletions persist.
+    /// Schema 2 -> 3 migration appends the SubSource built-in exactly
+    /// once (only when no site name already mentions SubSource) and
+    /// preserves every existing user site and setting; translation
+    /// fields arrive via serde defaults on load.
     pub fn normalize(&mut self) {
         if !self.sites_initialized {
             if self.sites.is_empty() {
@@ -789,8 +921,15 @@ impl AppConfig {
             }
             self.sites_initialized = true;
         }
-        if self.schema_version < 2 {
-            self.schema_version = 2;
+        if self.schema_version < 3 {
+            if !self
+                .sites
+                .iter()
+                .any(|s| s.name.to_ascii_lowercase().contains("subsource"))
+            {
+                self.sites.push(subsource_site());
+            }
+            self.schema_version = 3;
         }
     }
 
@@ -920,6 +1059,97 @@ mod tests {
     }
 
     #[test]
+    fn title_slug_cases() {
+        assert_eq!(title_slug("Hannibal"), "hannibal");
+        assert_eq!(title_slug("The Dark Knight"), "the-dark-knight");
+        // Apostrophes and punctuation become single dashes, runs collapse,
+        // leading/trailing dashes are trimmed.
+        assert_eq!(title_slug("Ocean's Eleven"), "ocean-s-eleven");
+        assert_eq!(
+            title_slug("  Spider-Man:  No Way Home! "),
+            "spider-man-no-way-home"
+        );
+        assert_eq!(title_slug("WALL·E"), "wall-e");
+        assert_eq!(title_slug(""), "");
+        assert_eq!(title_slug("!!!"), "");
+    }
+
+    #[test]
+    fn schema2_config_migrates_to_3_preserving_user_data() {
+        // A v0.1 (schema 2) config: changed language, one custom site,
+        // no translation fields at all.
+        let json = r#"{
+            "schema_version": 2,
+            "languages": ["fa"],
+            "enabled_providers": ["gestdown"],
+            "rename_policy": "online",
+            "sites_initialized": true,
+            "sites": [{
+                "name": "My Custom Site",
+                "enabled": true,
+                "base_url": "https://example.com",
+                "search_url_template": "https://example.com/s?q={query}"
+            }]
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(json).unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.schema_version, 3);
+        // User settings and custom site preserved untouched.
+        assert_eq!(cfg.languages, vec!["fa"]);
+        assert_eq!(cfg.enabled_providers, vec!["gestdown"]);
+        assert_eq!(cfg.rename_policy, RenamePolicy::Online);
+        assert_eq!(cfg.sites.len(), 2);
+        assert_eq!(cfg.sites[0].name, "My Custom Site");
+        assert!(cfg.sites[0].enabled);
+        assert_eq!(cfg.sites[0].tv_search_url_template, None);
+        assert_eq!(cfg.sites[0].movie_search_url_template, None);
+        // SubSource appended once, disabled/unverified, TV template set.
+        let sub = &cfg.sites[1];
+        assert_eq!(sub.name, "SubSource");
+        assert!(!sub.enabled && sub.builtin && !sub.verified && sub.detail_step);
+        assert_eq!(
+            sub.tv_search_url_template.as_deref(),
+            Some("https://subsource.net/subtitles/{title_slug}/season-{season}")
+        );
+        assert_eq!(
+            sub.search_url_template,
+            sub.tv_search_url_template.clone().unwrap()
+        );
+        assert_eq!(sub.movie_search_url_template, None);
+        // Translation defaults filled.
+        assert_eq!(cfg.translation_provider, "mymemory");
+        assert_eq!(cfg.mymemory_email, None);
+        assert_eq!(cfg.libretranslate_endpoint, "https://libretranslate.de");
+        assert_eq!(cfg.libretranslate_api_key, None);
+        assert_eq!(cfg.translate_source, "en");
+        assert_eq!(cfg.translate_target, "fa");
+        assert!(cfg.glossary.is_empty());
+        assert!(!cfg.auto_download_best);
+        assert!(!cfg.stamp_enabled);
+        assert_eq!(cfg.stamp_text, "");
+        assert_eq!(cfg.stamp_position, "beginning");
+        assert_eq!(cfg.ui_language, "en");
+        assert_eq!(cfg.short_line_max_cps, 20.0);
+        // Migration is idempotent: a second normalize adds nothing, and
+        // deleting SubSource at schema 3 is respected.
+        cfg.normalize();
+        assert_eq!(cfg.sites.len(), 2);
+        cfg.sites.retain(|s| s.name != "SubSource");
+        cfg.normalize();
+        assert_eq!(cfg.sites.len(), 1);
+    }
+
+    #[test]
+    fn builtin_sites_include_disabled_subsource() {
+        let sites = builtin_sites();
+        let sub = sites.iter().find(|s| s.name == "SubSource").unwrap();
+        assert!(!sub.enabled && !sub.verified && sub.builtin);
+        assert_eq!(sub.base_url, "https://subsource.net");
+        assert!(sub.notes.contains("UNVERIFIED"));
+        assert_eq!(AppConfig::default().schema_version, 3);
+    }
+
+    #[test]
     fn config_round_trip() {
         let dir = std::env::temp_dir().join(format!("sd-core-test-{}", std::process::id()));
         let path = dir.join("config.json");
@@ -927,9 +1157,19 @@ mod tests {
         cfg.languages = vec!["fa".into()];
         cfg.rename_policy = RenamePolicy::Online;
         cfg.overwrite_policy = OverwritePolicy::Sol;
+        cfg.translation_provider = "libretranslate".into();
+        cfg.glossary = vec![("hello".into(), "سلام".into())];
+        cfg.auto_download_best = true;
         cfg.save_to(&path).unwrap();
         let loaded = AppConfig::load_from(&path).unwrap();
         assert_eq!(loaded.languages, vec!["fa"]);
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.translation_provider, "libretranslate");
+        assert_eq!(
+            loaded.glossary,
+            vec![("hello".to_string(), "سلام".to_string())]
+        );
+        assert!(loaded.auto_download_best);
         assert_eq!(loaded.rename_policy, RenamePolicy::Online);
         assert_eq!(loaded.overwrite_policy, OverwritePolicy::Sol);
         #[cfg(unix)]

@@ -16,6 +16,7 @@ sd-provider-gestdown = { path = "../sd-provider-gestdown" }
 sd-release = { path = "../sd-release" }
 sd-scraper = { path = "../sd-scraper" }
 serde.workspace = true
+reqwest.workspace = true
 zip.workspace = true
 flate2.workspace = true
 encoding_rs.workspace = true

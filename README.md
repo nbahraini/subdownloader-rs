@@ -3,7 +3,9 @@
 A modular Rust port of [SubDownloader](https://subdownloader.net/) for
 **Windows, Linux and macOS** — automatic subtitle download/upload for video
 files by fast file hashing, recursive folder search, 60+ languages, GUI +
-CLI in a single binary.
+CLI in a single binary — plus a subtitle editor, free online
+translation/conversion, and the full Time Adjuster toolset (sync,
+join/split, repair).
 
 The original (Python/Qt, GPL-3.0) talked to OpenSubtitles over XML-RPC,
 which was shut down on 2023-12-31. This port keeps the original's workflow
@@ -23,6 +25,13 @@ subtitle websites you configure. API providers are optional extras.
 All candidates from all enabled providers/sites appear in **one list per
 video**, scored by **release match** (see below); select one (or several)
 and download the selection, or use **Download Best** for batch work.
+**Find Best Match** (per video, or Find Best for All) searches everything,
+auto-selects the best candidate per preferred language and labels its
+confidence — *Exact hash match*, *Strong release match* or *Weak match* —
+with score and match reasons; optionally auto-downloads (Settings →
+General). If a preferred language is missing but a strong candidate exists
+in another language, **Download + Translate** fetches it and opens the
+translator preloaded. CLI: `--find-best`.
 
 ### Release-match scoring
 
@@ -46,15 +55,21 @@ Built-in definitions (OpenSubtitles.org web, Podnapisi, YIFY Subtitles,
 SubDL) ship **disabled and labelled unverified**: checked 2026-12-15,
 every one bot-blocked the build machine (bot-check/Cloudflare/JS shell),
 so their parsers are fixture-tested only. Enable a site in the GUI
-**Sites** tab and run **Test search** from your own connection; adjust
+**Settings → Sites** and run **Test search** from your own connection; adjust
 selectors if markup changed. Your edits persist and are never overwritten
 on upgrade.
 
-**Add your own site** (GUI Sites tab, or the config file): name + search
+**Add your own site** (GUI Settings → Sites, or the config file): name + search
 URL template is enough — zero-config mode auto-extracts subtitle download
 links (`.srt/.zip/.gz/.ass`) from result/detail pages. Placeholders:
-`{query} {title} {year} {season} {episode} {imdb} {hash} {lang} {lang3}
-{lang_name}`. Optional CSS selectors / regexes (named groups
+`{query} {title} {title_slug} {year} {season} {episode} {imdb} {hash}
+{lang} {lang3} {lang_name}`. Separate TV/movie search templates are
+supported, and **Add site from example URL** derives a template from a
+pasted URL — e.g. `https://subsource.net/subtitles/hannibal/season-1`
+becomes `https://subsource.net/subtitles/{title_slug}/season-{season}`
+(editable before saving). A SubSource definition ships built-in but
+disabled/unverified: checked 2026-12-16, its static page contains show
+metadata only — subtitle rows are JS/API-driven, so nothing is faked.. Optional CSS selectors / regexes (named groups
 `link/title/lang/downloads/id`), a download-URL template
 (`{id} {detail} {lang}`), per-site delay, import/export JSON, and a
 Test-search button that shows parsed rows or the exact error. Worked
@@ -71,7 +86,7 @@ example — a site whose search is `https://example.com/find?q=...&lang=en`:
 }
 ```
 
-Add that object to `"sites": [...]` in the config file (schema v2), or
+Add that object to `"sites": [...]` in the config file (schema v3), or
 import it in the GUI. CLI: `--list-sites`, `--site NAME` (repeatable).
 
 Hard limits: **public pages only** — no CAPTCHA solving/bypass, no login
@@ -80,12 +95,82 @@ User-Agent, per-site delay (default 1 req/s), HTTP 429 surfaced with
 Retry-After. Sites that need JS rendering say so in their notes instead
 of returning fake results.
 
+
+## Settings menu
+
+Top menu bar: **File / Tools / Settings / Help**, with pages Main,
+Settings, Translate/Convert and Subtitle Editor. All custom-site
+management lives in **Settings → Sites** (the old Sites tab is gone);
+Settings also holds General (languages, rename/overwrite, UI language
+English/فارسی, stamp line, short-line threshold), Providers,
+Translation, and About/limits (including a manual **Check for updates**
+against GitHub releases — report only, never auto-downloads).
+
+## Translate & convert subtitles (free online tools)
+
+**Tools → Translate/Convert** (or CLI `--translate`): open a subtitle,
+pick source/target language (any of the 60+; default en → fa) and a free
+provider:
+
+| Provider | Cost/key | Limits |
+|---|---|---|
+| MyMemory | Free, no key; optional **your** email raises quota | ~5,000 chars/day anonymous, ~50,000/day with email; no auto-detect |
+| LibreTranslate | Free if you point it at a key-free instance or self-host; endpoint + optional key in Settings | Per-instance; auto-detect supported. Checked 2026-12-16: the well-known public mirrors now require a key or did not answer, so no mirror is bundled — enter your instance URL |
+
+**Privacy:** subtitle text is sent to the chosen online service — that is
+how free online translation works. Results are cached on disk
+(`translation-cache.json` next to the config), so re-runs and resuming
+after a quota stop don't re-spend quota; partial results are kept and
+shown. Formatting tags (`<i>`, `{\an8}`) are masked during translation
+and restored. A glossary (Settings → Translation, `find = replace` lines)
+is applied after translation. Side-by-side original|translated preview,
+then Save As in any supported format. Convert-only mode changes format,
+timing shift, framerate and tags without translating.
+
+```sh
+subdownloader --translate Movie.en.srt --from en --to fa
+subdownloader --translate Movie.en.srt --to fa --provider libretranslate --endpoint https://your-instance.example
+subdownloader --convert Movie.srt --to-format vtt --shift-ms 500
+```
+
+## Subtitle editor
+
+**Tools → Subtitle Editor**: cue table (start/end/duration/text/CPS with
+reading-speed colours), insert/delete/split/merge, shift all/selected,
+find & replace, validation panel (overlaps, empty, CPS) with jump-to-cue,
+undo/redo, dirty indicator + unsaved-changes confirm, Save/Save As in any
+format. Full Unicode everywhere; Persian/Arabic glyphs render via the
+embedded Vazirmatn font. Limitation: egui has no bidi shaping, so RTL text
+*displays* in logical order in editable fields — saved files are always
+correct logical-order Unicode.
+
+## Time Adjuster parity
+
+Everything [Time Adjuster](https://time-adjuster.en.download.it/) does,
+mapped to this app (we exceed it on Unicode — the original had none):
+
+| Time Adjuster ability | Here |
+|---|---|
+| Subtitles earlier/later (constant shift) | Editor Sync panel (±ms and ±seconds, all/from-selected), CLI `--shift-ms` |
+| Synchronize with video, "very easy" | Reference-point sync: one-point, two-point linear (drift), multi-point piecewise — Editor Sync panel with preview, CLI `--sync-one/--sync-two`. **Difference:** no embedded video player (the original loaded AVI/QT/MOV); attach the video for info and enter reference times from your player |
+| Framerate conversion | Presets 23.976/24/25/29.97/30 + custom, Editor Sync panel, CLI `--fps-from/--fps-to` |
+| Convert between formats | SRT, WebVTT, ASS, SSA, SBV, MicroDVD `{frame}{frame}` (fps-aware, default 25), MPL2 `[deciseconds]`, JACOsub, SubViewer `[hh:mm:ss]`, plain-time TXT `00:00:00`/`0:00:00`, TTML — any → any, GUI + `--convert --to-format` |
+| Join & split subtitle files | Tools/Editor Join (auto or user offset) & Split (cue/time, optional re-zero); CLI `--join`, `--split --split-at --rezero` |
+| Repair FTP-binary-damaged TXT | Editor/Tools Repair with before/after notes + undo; CLI `--convert --repair` (restores stripped line breaks, removes NUL/control chars, fixes timestamps) |
+| Sort lines by time | Editor button, CLI `--convert --sort` |
+| Video & subtitle file info | Editor info line (format/cues/span/CPS/overlaps); Main-page Video info (size, moviehash, duration/fps/resolution from MP4/AVI headers or ffprobe if present, else "not available"); CLI `--info` |
+| Scan & repair too-early-disappearing lines | Editor Scan/Fix short lines (configurable max CPS, extends to next cue − gap, undoable); CLI `--convert --fix-short-lines` |
+| Stamp line | Settings → General (enable/text/beginning/end/both, off by default), applied on save/export; CLI `--stamp` |
+| Check online for new version | Settings → About, manual only, GitHub releases, report + link, no auto-install |
+| Change program language | Settings → General: English / فارسی UI (menus, tabs, key buttons, settings headings; missing strings fall back to English) |
+| Unicode | ✓ full Unicode everywhere (original: none) |
+
 ## Quick start
 
 1. Run `subdownloader` — the GUI opens. Drag & drop video files or a
    folder, tick languages (English + Persian are pre-selected), press
    **Search**, then **Download Best**.
-2. Enable a scraper site in the **Sites** tab (built-ins are
+2. Enable a scraper site in the **Settings → Sites** (built-ins are
    unverified — Test search first) or add your own site by search-URL
    template. TheSubDB and Gestdown work with no key at all.
    OpenSubtitles REST API is optional/off by default; if you have your
@@ -143,6 +228,8 @@ A Cargo workspace; every crate is independently testable and has one job:
 | `sd-provider-gestdown` | Gestdown/Addic7ed TV provider | sd-core, sd-providers, reqwest |
 | `sd-release` | Release-name tag parsing + match scoring with explanations | sd-core |
 | `sd-scraper` | Generic data-driven site scraper (selectors/regex/zero-config), rate-limited, public pages only | sd-core, sd-providers, scraper, regex |
+| `sd-subtitle` | Subtitle cue model: parse/write 11 formats, conversion, shift/scale/fps, sync (one/two/piecewise), join/split, FTP-damage repair, short-line scan/fix, sort, stamp, validation, editor model with undo/redo | encoding_rs, regex |
+| `sd-translate` | Free online translation: MyMemory + LibreTranslate providers, tag masking, chunking, disk cache, glossary, cancel/partial results | sd-core, sd-subtitle, reqwest |
 | `sd-engine` | Orchestration: scan → hash → search all providers → merge/dedupe/score → download best/selected → zip/gz extraction → UTF-8 conversion → atomic write; progress events | all of the above |
 | `sd-cli` | Original-compatible CLI | sd-engine … |
 | `sd-gui` | egui GUI (background threads + channels, status bar, log) | sd-engine …, eframe, rfd |
@@ -182,7 +269,7 @@ Stored per-OS via the `directories` crate
 (`~/.config/subdownloader-rs/config.json` on Linux,
 `%APPDATA%\SubDownloader-RS\config.json` on Windows,
 `~/Library/Application Support/SubDownloader-RS/config.json` on macOS).
-Scraper site definitions live there too (schema v2). The API key lives there (file chmod 600 on Unix) unless
+Scraper site definitions live there too (schema v3; v0.1 schema-2 configs migrate automatically, preserving your sites and settings). The API key lives there (file chmod 600 on Unix) unless
 `OPENSUBTITLES_API_KEY` is set, which wins. Secrets are never logged;
 the OpenSubtitles password is session-only.
 

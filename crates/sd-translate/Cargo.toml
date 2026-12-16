@@ -1,0 +1,14 @@
+[package]
+name = "sd-translate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Free subtitle translation providers (MyMemory, LibreTranslate) with tag masking, chunking and caching"
+
+[dependencies]
+sd-core = { path = "../sd-core" }
+sd-subtitle = { path = "../sd-subtitle" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+md-5.workspace = true

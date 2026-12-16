@@ -14,7 +14,8 @@
 //! of being hammered through.
 
 use sd_core::{
-    lang3, language_by_code, user_agent, SdError, SdResult, SiteDefinition, SubtitleCandidate,
+    lang3, language_by_code, title_slug, user_agent, SdError, SdResult, SiteDefinition,
+    SubtitleCandidate,
 };
 use sd_providers::{Capabilities, DownloadedSubtitle, SearchQuery, SubtitleProvider};
 use std::sync::Mutex;
@@ -111,7 +112,7 @@ impl SiteProvider {
 
     /// Run the definition against a query. Also used by GUI "Test search".
     pub fn search_site(&self, query: &SearchQuery) -> SdResult<Vec<SubtitleCandidate>> {
-        let template_has_lang = self.def.search_url_template.contains("{lang");
+        let template_has_lang = search_template_for(&self.def, query).contains("{lang");
         let languages: Vec<String> = if query.languages.is_empty() {
             vec!["en".to_string()]
         } else {
@@ -136,12 +137,7 @@ impl SiteProvider {
     }
 
     fn search_once(&self, query: &SearchQuery, language: &str) -> SdResult<Vec<SubtitleCandidate>> {
-        let use_hash = query.moviehash.is_some() && self.def.hash_url_template.is_some();
-        let template = if use_hash {
-            self.def.hash_url_template.as_deref().unwrap()
-        } else {
-            &self.def.search_url_template
-        };
+        let (template, use_hash) = chosen_template(&self.def, query);
         let url = expand_template(template, query, language);
         let html = self.get_html(&url)?;
         let rows = parse_results(&self.def, &html, &url, language);
@@ -266,6 +262,34 @@ pub fn site_display_name(def: &SiteDefinition) -> String {
 
 // ------------------------------------------------------------- templating
 
+/// Which search template a query uses, and whether it is the hash
+/// template (hash results are marked `hash_match`). Precedence:
+/// TV template for TV queries, movie template for movie queries, then
+/// the hash template when a moviehash is known, then the plain search
+/// template. Empty-string templates count as unset.
+fn chosen_template<'a>(def: &'a SiteDefinition, query: &SearchQuery) -> (&'a str, bool) {
+    let non_empty = |t: &'a Option<String>| t.as_deref().filter(|s| !s.trim().is_empty());
+    if query.is_tv() {
+        if let Some(t) = non_empty(&def.tv_search_url_template) {
+            return (t, false);
+        }
+    } else if let Some(t) = non_empty(&def.movie_search_url_template) {
+        return (t, false);
+    }
+    if query.moviehash.is_some() {
+        if let Some(t) = non_empty(&def.hash_url_template) {
+            return (t, true);
+        }
+    }
+    (&def.search_url_template, false)
+}
+
+/// The search URL template [`SiteProvider::search_site`] would use for
+/// this query (for GUI preview / "Test search" display).
+pub fn search_template_for<'a>(def: &'a SiteDefinition, query: &SearchQuery) -> &'a str {
+    chosen_template(def, query).0
+}
+
 pub fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -280,6 +304,11 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+/// Expand a search URL template. Placeholders: `{query}` (title plus
+/// SxxEyy/year), `{title}`, `{title_slug}` (see [`sd_core::title_slug`]),
+/// `{year}`, `{season}`, `{episode}`, `{imdb}`, `{hash}`, `{lang}`,
+/// `{lang3}`, `{lang_name}`. Values are URL-encoded except the
+/// already-safe slug/codes/numbers.
 pub fn expand_template(template: &str, query: &SearchQuery, language: &str) -> String {
     let lang_name = language_by_code(language)
         .map(|l| l.name)
@@ -295,6 +324,8 @@ pub fn expand_template(template: &str, query: &SearchQuery, language: &str) -> S
     };
     template
         .replace("{query}", &url_encode(&title_query))
+        // Before {title}: "{title_slug}" contains "{title" as a prefix.
+        .replace("{title_slug}", &title_slug(&query.title))
         .replace("{title}", &url_encode(&query.title))
         .replace(
             "{year}",
@@ -332,6 +363,312 @@ fn expand_download_template(template: &str, row: &RawRow, language: &str) -> Str
         .replace("{detail}", &row.link)
         .replace("{lang3}", lang3(language))
         .replace("{lang}", language)
+}
+
+// ------------------------------------------------- derive from an example
+
+const LANG_NAME_SEGMENTS: &[&str] = &[
+    "english",
+    "persian",
+    "farsi",
+    "arabic",
+    "french",
+    "german",
+    "spanish",
+    "italian",
+    "portuguese",
+    "russian",
+    "dutch",
+    "turkish",
+    "polish",
+    "swedish",
+    "danish",
+    "norwegian",
+    "finnish",
+    "czech",
+    "hungarian",
+    "ukrainian",
+    "hebrew",
+    "hindi",
+    "japanese",
+    "korean",
+    "chinese",
+    "urdu",
+    "azerbaijani",
+    "bulgarian",
+    "croatian",
+    "serbian",
+    "romanian",
+    "greek",
+    "indonesian",
+    "malay",
+    "vietnamese",
+    "thai",
+];
+const LANG_CODE_SEGMENTS: &[&str] = &[
+    "en", "fa", "ar", "fr", "de", "es", "it", "pt", "ru", "nl", "tr", "pl", "sv", "da", "no", "fi",
+    "cs", "hu", "uk", "he", "ja", "ko", "hi", "ur", "az", "bg", "hr", "sr", "ro", "el", "id", "ms",
+    "vi", "th",
+];
+/// Path segments that are site furniture, never a title slug.
+const GENERIC_SEGMENTS: &[&str] = &[
+    "subtitles",
+    "subtitle",
+    "subs",
+    "sub",
+    "movie",
+    "movies",
+    "tv",
+    "series",
+    "show",
+    "shows",
+    "search",
+    "download",
+    "downloads",
+    "season",
+    "seasons",
+    "episode",
+    "episodes",
+    "lang",
+    "language",
+    "detail",
+    "details",
+    "title",
+    "watch",
+    "free",
+    "srt",
+    "category",
+    "genre",
+    "index",
+    "home",
+];
+
+fn is_year_segment(seg: &str) -> bool {
+    seg.len() == 4
+        && seg.bytes().all(|b| b.is_ascii_digit())
+        && seg
+            .parse::<u32>()
+            .map(|y| (1900..=2099).contains(&y))
+            .unwrap_or(false)
+}
+
+fn slug_like(seg: &str) -> bool {
+    seg.len() >= 2
+        && seg.chars().any(|c| c.is_alphabetic())
+        && !seg.contains('.')
+        && !seg.contains('{')
+        && !GENERIC_SEGMENTS.contains(&seg.to_ascii_lowercase().as_str())
+}
+
+/// Replace embedded season/episode/imdb patterns inside one segment.
+/// Returns the (possibly unchanged) segment.
+fn transform_segment(seg: &str) -> String {
+    let lower = seg.to_ascii_lowercase();
+    if LANG_NAME_SEGMENTS.contains(&lower.as_str()) {
+        return "{lang_name}".to_string();
+    }
+    if LANG_CODE_SEGMENTS.contains(&lower.as_str()) {
+        return "{lang}".to_string();
+    }
+    if is_year_segment(seg) {
+        return "{year}".to_string();
+    }
+    // Whole-segment s01 / e02.
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b's' || bytes[0] == b'e')
+        && lower[1..].bytes().all(|b| b.is_ascii_digit())
+        && lower.len() <= 3
+    {
+        return if bytes[0] == b's' {
+            "s{season}".to_string()
+        } else {
+            "e{episode}".to_string()
+        };
+    }
+    // Embedded patterns; regex is already a dependency of this crate.
+    let mut out = seg.to_string();
+    let patterns: [(&str, &str); 5] = [
+        (r"(?i)\btt\d{5,}\b", "{imdb}"),
+        (r"(?i)\bs\d{1,2}e\d{1,2}\b", "s{season}e{episode}"),
+        (r"(?i)\b(season)([-_]?)\d+\b", "$1-$2{season}"),
+        (r"(?i)\b(episode)([-_]?)\d+\b", "$1-$2{episode}"),
+        (r"(?i)\b(ep)([-_])\d+\b", "$1$2{episode}"),
+    ];
+    for (pat, repl) in patterns {
+        if let Ok(re) = regex::Regex::new(pat) {
+            out = re.replace_all(&out, repl).into_owned();
+        }
+    }
+    // "season-{season}" with a doubled separator from the capture above
+    // ("season--{season}" when the example already had the dash).
+    out = out
+        .replace("season--{season}", "season-{season}")
+        .replace("season-_{season}", "season_{season}")
+        .replace("episode--{episode}", "episode-{episode}")
+        .replace("episode-_{episode}", "episode_{episode}");
+    out
+}
+
+/// Turn a pasted example URL from a subtitle site into a search URL
+/// template plus a suggested site name, for the "add custom site" flow.
+///
+/// Heuristics over path segments: `season-<n>` / `season/<n>` ->
+/// `season-{season}` / `season/{season}` (same for episode),
+/// `s01e02` -> `s{season}e{episode}`, a language name/code segment ->
+/// `{lang_name}` / `{lang}`, a 4-digit year -> `{year}`, `tt\d+` ->
+/// `{imdb}`, and the slug segment before a season segment (or the first
+/// slug after `/subtitles/`, `/subtitle/`, `/movie/`, `/tv/`, ...) ->
+/// `{title_slug}` (a trailing `-<year>` on that slug becomes `-{year}`).
+/// The suggested name is the host's first label, capitalised
+/// (`subsource.net` -> `Subsource`). The query string is kept as-is.
+///
+/// Returns `None` for non-http(s) input, a missing host, or when no
+/// placeholder could be derived at all (nothing to generalise).
+pub fn derive_template_from_example(url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let suggested_name = {
+        let label = host
+            .strip_prefix("www.")
+            .unwrap_or(host)
+            .split('.')
+            .next()
+            .unwrap_or(host);
+        let mut name = String::new();
+        for part in label.split(['-', '_']).filter(|p| !p.is_empty()) {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                name.extend(first.to_uppercase());
+                name.push_str(&chars.as_str().to_ascii_lowercase());
+            }
+        }
+        if name.is_empty() {
+            return None;
+        }
+        name
+    };
+
+    let raw_segments: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    let mut segments: Vec<String> = raw_segments.iter().map(|s| transform_segment(s)).collect();
+
+    // "season/1" and "episode/2" pairs: the bare number after the word.
+    for i in 1..segments.len() {
+        let prev = raw_segments[i - 1].to_ascii_lowercase();
+        let placeholder = match prev.as_str() {
+            "season" => Some("{season}"),
+            "episode" | "ep" => Some("{episode}"),
+            _ => None,
+        };
+        if let Some(ph) = placeholder {
+            if !raw_segments[i].is_empty() && raw_segments[i].bytes().all(|b| b.is_ascii_digit()) {
+                segments[i] = ph.to_string();
+            }
+        }
+    }
+
+    // Title slug: (a) segment right before a season-bearing segment,
+    // (b) first slug after a marker segment, (c) slug prefix of a
+    // segment like "hannibal-s01e02" / "hannibal-season-1".
+    let mut title_idx: Option<usize> = None;
+    if let Some(season_idx) = segments.iter().position(|s| s.contains("{season}")) {
+        // "hannibal/season-1": title is one back; "hannibal/season/1":
+        // the bare word sits between title and {season}, so go two back.
+        let mut candidate = season_idx.checked_sub(1);
+        if let Some(c) = candidate {
+            if matches!(
+                raw_segments[c].to_ascii_lowercase().as_str(),
+                "season" | "episode" | "ep"
+            ) {
+                candidate = c.checked_sub(1);
+            }
+        }
+        if let Some(c) = candidate {
+            if slug_like(&segments[c]) {
+                title_idx = Some(c);
+            }
+        }
+    }
+    if title_idx.is_none() {
+        const MARKERS: &[&str] = &[
+            "subtitles",
+            "subtitle",
+            "movie",
+            "movies",
+            "tv",
+            "series",
+            "show",
+            "shows",
+            "search",
+        ];
+        for (i, raw) in raw_segments.iter().enumerate() {
+            if MARKERS.contains(&raw.to_ascii_lowercase().as_str()) {
+                if let Some(j) = (i + 1..segments.len()).find(|&j| slug_like(&segments[j])) {
+                    title_idx = Some(j);
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(i) = title_idx {
+        let seg = segments[i].clone();
+        // "the-dark-knight-2008" -> "{title_slug}-{year}".
+        let embedded_year = seg
+            .rsplit_once(['-', '_'])
+            .filter(|(head, tail)| slug_like(head) && is_year_segment(tail))
+            .map(|(_, tail)| tail.to_string());
+        segments[i] = match embedded_year {
+            Some(year) => {
+                let sep = if seg.contains(&format!("_{year}")) {
+                    '_'
+                } else {
+                    '-'
+                };
+                format!("{{title_slug}}{sep}{{year}}")
+            }
+            None => "{title_slug}".to_string(),
+        };
+    } else {
+        for seg in segments.iter_mut() {
+            for suffix in [
+                "-s{season}e{episode}",
+                "-season-{season}",
+                "_s{season}e{episode}",
+            ] {
+                if let Some(head) = seg.strip_suffix(suffix) {
+                    if slug_like(head) {
+                        *seg = format!("{{title_slug}}{suffix}");
+                    }
+                }
+            }
+        }
+    }
+
+    if !segments.iter().any(|s| s.contains('{')) {
+        return None;
+    }
+    let mut template = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        template.push_str(&format!(":{port}"));
+    }
+    template.push('/');
+    template.push_str(&segments.join("/"));
+    if parsed.path().ends_with('/') && !segments.is_empty() {
+        template.push('/');
+    }
+    if let Some(query) = parsed.query() {
+        if !query.is_empty() {
+            template.push('?');
+            template.push_str(query);
+        }
+    }
+    Some((template, suggested_name))
 }
 
 // ---------------------------------------------------------------- parsing
@@ -707,6 +1044,133 @@ mod tests {
         assert!(url.contains("/per/fa/Persian"));
         assert!(url.contains("q=The+Movie+S01E02"));
         assert!(url.contains("h=0123456789abcdef"));
+    }
+
+    #[test]
+    fn template_expansion_title_slug_and_template_choice() {
+        let tv = SearchQuery {
+            title: "The Dark Knight".into(),
+            season: Some(1),
+            episode: Some(2),
+            moviehash: Some("0123456789abcdef".into()),
+            languages: vec!["en".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_template(
+                "https://subsource.net/subtitles/{title_slug}/season-{season}",
+                &tv,
+                "en"
+            ),
+            "https://subsource.net/subtitles/the-dark-knight/season-1"
+        );
+
+        let def = SiteDefinition {
+            search_url_template: "https://x.test/search?q={query}".into(),
+            hash_url_template: Some("https://x.test/hash/{hash}".into()),
+            tv_search_url_template: Some("https://x.test/tv/{title_slug}/season-{season}".into()),
+            movie_search_url_template: Some("https://x.test/movie/{title_slug}".into()),
+            ..Default::default()
+        };
+        // TV/movie templates win over hash; hash is the fallback.
+        assert_eq!(
+            search_template_for(&def, &tv),
+            "https://x.test/tv/{title_slug}/season-{season}"
+        );
+        let movie = SearchQuery {
+            title: "Hannibal".into(),
+            moviehash: Some("0123456789abcdef".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_template_for(&def, &movie),
+            "https://x.test/movie/{title_slug}"
+        );
+        let mut no_movie = def.clone();
+        no_movie.movie_search_url_template = None;
+        assert_eq!(
+            search_template_for(&no_movie, &movie),
+            "https://x.test/hash/{hash}"
+        );
+        let plain = SearchQuery {
+            title: "Hannibal".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_template_for(&no_movie, &plain),
+            "https://x.test/search?q={query}"
+        );
+        // The shipped SubSource definition picks its TV template for TV.
+        let sub = sd_core::subsource_site();
+        assert_eq!(
+            search_template_for(&sub, &tv),
+            "https://subsource.net/subtitles/{title_slug}/season-{season}"
+        );
+    }
+
+    #[test]
+    fn derive_template_from_example_cases() {
+        let (template, name) =
+            derive_template_from_example("https://subsource.net/subtitles/hannibal/season-1")
+                .unwrap();
+        assert_eq!(
+            template,
+            "https://subsource.net/subtitles/{title_slug}/season-{season}"
+        );
+        assert!(name == "Subsource" || name == "SubSource", "got {name}");
+
+        // Movie URL with year + language-name segments.
+        let (template, name) = derive_template_from_example(
+            "https://www.example-subs.com/subtitles/the-dark-knight/2008/english",
+        )
+        .unwrap();
+        assert_eq!(
+            template,
+            "https://www.example-subs.com/subtitles/{title_slug}/{year}/{lang_name}"
+        );
+        assert_eq!(name, "ExampleSubs");
+
+        // s01e02 segment + language-code segment.
+        let (template, name) =
+            derive_template_from_example("https://subs.example.net/tv/hannibal/s01e02/fa").unwrap();
+        assert_eq!(
+            template,
+            "https://subs.example.net/tv/{title_slug}/s{season}e{episode}/{lang}"
+        );
+        assert_eq!(name, "Subs");
+
+        // season/<n>/episode/<n> pairs and an IMDb id segment.
+        let (template, _) =
+            derive_template_from_example("https://x.test/subtitles/hannibal/season/1/episode/2")
+                .unwrap();
+        assert_eq!(
+            template,
+            "https://x.test/subtitles/{title_slug}/season/{season}/episode/{episode}"
+        );
+        let (template, _) =
+            derive_template_from_example("https://x.test/subtitles/tt1234567/persian").unwrap();
+        assert_eq!(template, "https://x.test/subtitles/{imdb}/{lang_name}");
+
+        // Slug with an embedded year, and slug-s01e02 in one segment.
+        let (template, _) =
+            derive_template_from_example("https://x.test/movie/the-dark-knight-2008/english")
+                .unwrap();
+        assert_eq!(
+            template,
+            "https://x.test/movie/{title_slug}-{year}/{lang_name}"
+        );
+        let (template, _) =
+            derive_template_from_example("https://x.test/subtitles/hannibal-s01e02").unwrap();
+        assert_eq!(
+            template,
+            "https://x.test/subtitles/{title_slug}-s{season}e{episode}"
+        );
+
+        // Garbage / non-http / nothing to generalise.
+        assert!(derive_template_from_example("not a url").is_none());
+        assert!(derive_template_from_example("").is_none());
+        assert!(derive_template_from_example("ftp://x.test/subtitles/hannibal/season-1").is_none());
+        assert!(derive_template_from_example("https://example.com/").is_none());
     }
 
     #[test]
